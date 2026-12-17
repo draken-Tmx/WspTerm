@@ -122,6 +122,7 @@ pub struct StickerPreview {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
+    Loading,
     Home,
     Conversation,
     Linking,
@@ -145,6 +146,13 @@ pub struct App {
     pub conversation_scroll: usize,
     pub qr_code: String,
     pub connection_status: String,
+    pub sync_state: String,
+    pub sync_message: String,
+    pub last_sync: i64,
+    pub sync_messages: usize,
+    pub sync_chats: usize,
+    pub backfill_done: usize,
+    pub backfill_total: usize,
     pub media: HashMap<String, MediaFile>,
     pub stickers: HashMap<String, stickers::StickerImage>,
     media_protocols: HashMap<String, Protocol>,
@@ -173,7 +181,7 @@ impl App {
         Self {
             edition,
             active_tab: Tab::Chats,
-            screen: Screen::Home,
+            screen: Screen::Loading,
             chats: Vec::new(),
             selected_chat: None,
             selected_index: 0,
@@ -187,6 +195,13 @@ impl App {
             conversation_scroll: 0,
             qr_code: String::new(),
             connection_status: "Waiting for WhatsApp connection...".to_string(),
+            sync_state: "connecting".to_string(),
+            sync_message: String::new(),
+            last_sync: 0,
+            sync_messages: 0,
+            sync_chats: 0,
+            backfill_done: 0,
+            backfill_total: 0,
             media: HashMap::new(),
             stickers: HashMap::new(),
             media_protocols: HashMap::new(),
@@ -367,6 +382,52 @@ impl App {
         self.conversation_scroll = 0;
     }
 
+    fn sort_chats_by_recent(&mut self) {
+        let selected_chat_id = self
+            .selected_chat
+            .and_then(|index| self.chats.get(index))
+            .map(|chat| chat.id.clone());
+        let selected_visible_id = self
+            .visible_chat_indices()
+            .get(self.selected_index)
+            .and_then(|index| self.chats.get(*index))
+            .map(|chat| chat.id.clone());
+        let messages = &self.messages;
+
+        self.chats.sort_by(|left, right| {
+            let left_time = messages
+                .get(&left.id)
+                .and_then(|items| items.last())
+                .map(|message| message.timestamp)
+                .unwrap_or(0);
+            let right_time = messages
+                .get(&right.id)
+                .and_then(|items| items.last())
+                .map(|message| message.timestamp)
+                .unwrap_or(0);
+
+            right_time
+                .cmp(&left_time)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+
+        if let Some(id) = selected_chat_id {
+            self.selected_chat = self.chats.iter().position(|chat| chat.id == id);
+        }
+
+        if let Some(id) = selected_visible_id {
+            self.selected_index = self
+                .visible_chat_indices()
+                .iter()
+                .position(|index| {
+                    self.chats
+                        .get(*index)
+                        .is_some_and(|chat| chat.id == id)
+                })
+                .unwrap_or(0);
+        }
+    }
+
     pub fn visible_chat_indices(&self) -> Vec<usize> {
         let query = self.search_query.trim().to_lowercase();
 
@@ -545,56 +606,59 @@ impl App {
         }
 
         let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut visible_targets: Vec<(String, String)> = Vec::new();
+        let mut preload_targets: Vec<(String, String)> = Vec::new();
 
-        match self.screen {
-            Screen::Conversation => {
-                let Some(chat_id) = self.selected_chat().map(|chat| chat.id.clone()) else {
-                    return Vec::new();
-                };
-                let messages = self.selected_messages();
-                let viewport = rows.saturating_sub(8).max(5) as usize;
-                let mut heights = Vec::with_capacity(messages.len());
-                let mut total = 0usize;
+        if self.screen == Screen::Conversation {
+            let Some(chat_id) = self.selected_chat().map(|chat| chat.id.clone()) else {
+                return Vec::new();
+            };
+            let messages = self.selected_messages();
+            let viewport = rows.saturating_sub(8).max(5) as usize;
+            let mut heights = Vec::with_capacity(messages.len());
+            let mut total = 0usize;
 
-                for message in messages {
-                    let height = self.estimate_message_height(message, columns);
-                    heights.push(height);
-                    total += height + 1;
-                }
-
-                let max_scroll = total.saturating_sub(viewport);
-                let scroll = max_scroll.saturating_sub(
-                    self.conversation_scroll.min(max_scroll),
-                );
-                let visible_start = scroll;
-                let visible_end = scroll + viewport;
-                let mut position = 0usize;
-
-                for (index, message) in messages.iter().enumerate() {
-                    let start = position;
-                    let end = position + heights[index];
-
-                    if end > visible_start
-                        && start < visible_end
-                        && is_media_text(&message.text)
-                    {
-                        targets.push((message.id.clone(), chat_id.clone()));
-                    }
-
-                    position += heights[index] + 1;
-                }
+            for message in messages {
+                let height = self.estimate_message_height(message, columns);
+                heights.push(height);
+                total += height + 1;
             }
 
-            _ => {}
+            let max_scroll = total.saturating_sub(viewport);
+            let scroll = max_scroll.saturating_sub(
+                self.conversation_scroll.min(max_scroll),
+            );
+            let visible_start = scroll;
+            let visible_end = scroll + viewport;
+            let mut position = 0usize;
+
+            for (index, message) in messages.iter().enumerate() {
+                let start = position;
+                let end = position + heights[index];
+
+                if is_media_text(&message.text) {
+                    preload_targets.push((message.id.clone(), chat_id.clone()));
+
+                    if end > visible_start && start < visible_end {
+                        visible_targets.push((message.id.clone(), chat_id.clone()));
+                    }
+                }
+
+                position += heights[index] + 1;
+            }
+        }
+
+        for (id, _) in &visible_targets {
+            if self.media.contains_key(id) {
+                self.load_media(id);
+            }
         }
 
         let mut requests = Vec::new();
 
-        for (id, chat_id) in targets {
-            if self.media.contains_key(&id) {
-                self.load_media(&id);
-            } else if !self.requested_media.contains(&id)
+        for (id, chat_id) in preload_targets.into_iter().rev().take(300).rev() {
+            if !self.media.contains_key(&id)
+                && !self.requested_media.contains(&id)
                 && !self.failed_media.contains(&id)
             {
                 self.requested_media.insert(id.clone());
@@ -865,6 +929,10 @@ impl App {
                 if let Some(messages) = data.get("messages") {
                     self.ingest_messages(messages, false);
                 }
+
+                if matches!(self.screen, Screen::Loading | Screen::Linking) {
+                    self.screen = Screen::Home;
+                }
             }
 
             "chats.upsert" | "chats.update" => {
@@ -876,10 +944,45 @@ impl App {
             }
 
             "messages.upsert" => {
+                let live = data
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind == "notify");
+
                 if let Some(messages) = data.get("messages") {
-                    self.ingest_messages(messages, true);
+                    self.ingest_messages(messages, live);
                 } else {
-                    self.ingest_messages(data, true);
+                    self.ingest_messages(data, live);
+                }
+            }
+
+            "sync.status" => {
+                if let Some(state) = data.get("state").and_then(Value::as_str) {
+                    self.sync_state = state.to_string();
+                }
+
+                if let Some(message) = data.get("message").and_then(Value::as_str) {
+                    self.sync_message = message.to_string();
+                }
+
+                if let Some(timestamp) = data.get("timestamp").and_then(parse_integer) {
+                    self.last_sync = timestamp;
+                }
+
+                if let Some(count) = data.get("messages").and_then(parse_integer) {
+                    self.sync_messages = count.max(0) as usize;
+                }
+
+                if let Some(count) = data.get("chats").and_then(parse_integer) {
+                    self.sync_chats = count.max(0) as usize;
+                }
+
+                if let Some(count) = data.get("backfillDone").and_then(parse_integer) {
+                    self.backfill_done = count.max(0) as usize;
+                }
+
+                if let Some(count) = data.get("backfillTotal").and_then(parse_integer) {
+                    self.backfill_total = count.max(0) as usize;
                 }
             }
 
@@ -1257,6 +1360,8 @@ impl App {
                 }
             }
         }
+
+        self.sort_chats_by_recent();
     }
 
 
@@ -1378,6 +1483,7 @@ impl App {
         }
 
         self.refresh_chat_names();
+        self.sort_chats_by_recent();
     }
 
     fn ingest_contacts(&mut self, data: &Value) {
@@ -1525,6 +1631,12 @@ fn parse_integer(value: &Value) -> Option<i64> {
         .as_i64()
         .or_else(|| value.as_u64().and_then(|number| i64::try_from(number).ok()))
         .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+        .or_else(|| {
+            let low = value.get("low").and_then(Value::as_i64)?;
+            let high = value.get("high").and_then(Value::as_i64).unwrap_or(0);
+
+            Some(high.saturating_mul(4_294_967_296).saturating_add(low))
+        })
 }
 
 fn parse_unread(value: &Value) -> Option<u32> {
@@ -2285,6 +2397,12 @@ fn main() -> io::Result<()> {
             media_dirty = false;
         }
 
+        if app.screen == Screen::Loading
+            && last_draw.elapsed() >= Duration::from_millis(80)
+        {
+            dirty = true;
+        }
+
         if dirty || last_draw.elapsed() >= Duration::from_secs(30) {
             terminal.draw(|frame| ui::render(frame, &app))?;
             dirty = false;
@@ -2478,6 +2596,20 @@ fn main() -> io::Result<()> {
                                             format!("Error writing to bridge: {error}");
                                     }
                                 }
+                            }
+
+                            _ => {}
+                        }
+
+                        continue;
+                    }
+
+                    if app.screen == Screen::Loading {
+                        match key.code {
+                            KeyCode::Char('q')
+                            | KeyCode::Char('Q')
+                            | KeyCode::Esc => {
+                                app.running = false;
                             }
 
                             _ => {}

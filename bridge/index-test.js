@@ -11,6 +11,7 @@ import makeWASocket, {
     S_WHATSAPP_NET,
     proto,
     getUrlFromDirectPath,
+    ALL_WA_PATCH_NAMES,
 } from "@whiskeysockets/baileys";
 
 import qrcode from "qrcode-terminal";
@@ -61,9 +62,446 @@ let reconnectTimer = null;
 let isStarting = false;
 let connectedSocket = null;
 let activeChatId = null;
+let syncSettleTimer = null;
+let syncInterval = null;
+let initialSyncTimer = null;
+let historyFlushTimer = null;
+let appendFlushTimer = null;
+let initialSyncComplete = false;
+let pendingAppendMessages = [];
+let backfillActive = false;
+let backfillJobs = [];
+let backfillInFlight = new Map();
+let backfillPending = 0;
+let backfillDone = 0;
+let backfillTotal = 0;
+let backfillStartedAt = 0;
+const SYNC_INTERVAL_MS = 15_000;
+const SYNC_SETTLE_MS = 1_200;
+const INITIAL_SYNC_QUIET_MS = 2_500;
+const HISTORY_FLUSH_MS = 1_200;
+const FULL_SYNC_INTERVAL_MS = 300_000;
+const BACKFILL_CONCURRENCY = 4;
+const BACKFILL_TIMEOUT_MS = 2_500;
+const BACKFILL_PAGE_SIZE = 100;
+const BACKFILL_MAX_REQUESTS_PER_CHAT = 40;
+const BACKFILL_MAX_DURATION_MS = 180_000;
+let lastFullSyncRequestAt = 0;
 
 function log(message) {
     process.stderr.write(`[WspTerm Sync] ${message}\n`);
+}
+
+function normalizeTimestamp(value) {
+    if (value === null || value === undefined) return value;
+
+    if (typeof value === "number") return value;
+
+    if (typeof value === "bigint") return Number(value);
+
+    if (typeof value === "string" && /^\d+$/.test(value)) {
+        return Number(value);
+    }
+
+    if (typeof value === "object" && value.low !== undefined) {
+        const low = Number(value.low) >>> 0;
+        const high = Number(value.high ?? 0);
+        const result = high * 4294967296 + low;
+        return Number.isSafeInteger(result) ? result : low;
+    }
+
+    return value;
+}
+
+function emitSync(state, message = "") {
+    emit("sync.status", {
+        state,
+        message,
+        timestamp: Math.floor(Date.now() / 1000),
+        chats: chats.size,
+        messages: messages.size,
+        backfillDone,
+        backfillTotal,
+    });
+}
+
+function scheduleSynced() {
+    clearTimeout(syncSettleTimer);
+    syncSettleTimer = setTimeout(() => {
+        syncSettleTimer = null;
+        emitSync("synced");
+    }, SYNC_SETTLE_MS);
+}
+
+function messageTimestampOf(message) {
+    return Number(normalizeTimestamp(message?.messageTimestamp ?? 0)) || 0;
+}
+
+function oldestMessageForChat(chatId) {
+    const list = chatMessagesFor(chatId);
+
+    if (!list.length) return null;
+
+    list.sort((left, right) => messageTimestampOf(left) - messageTimestampOf(right));
+
+    return list[0];
+}
+
+function recentChatTimestamp(chatId) {
+    const list = chatMessagesFor(chatId);
+
+    if (list.length) {
+        return list.reduce(
+            (max, message) => Math.max(max, messageTimestampOf(message)),
+            0
+        );
+    }
+
+    const chat = chats.get(findChatKey(chatId));
+    return Number(normalizeTimestamp(chat?.conversationTimestamp ?? 0)) || 0;
+}
+
+function isBackfillChat(chatId) {
+    return typeof chatId === "string"
+        && chatId.length > 0
+        && chatId !== "status@broadcast"
+        && !chatId.endsWith("@newsletter")
+        && !chatId.endsWith("@broadcast");
+}
+
+function scheduleInitialSyncFinish() {
+    if (initialSyncComplete || backfillActive) {
+        return;
+    }
+
+    clearTimeout(initialSyncTimer);
+    initialSyncTimer = setTimeout(finishInitialSync, INITIAL_SYNC_QUIET_MS);
+}
+
+function finishInitialSync() {
+    if (initialSyncComplete || !connectedSocket) {
+        return;
+    }
+
+    if (!backfillActive) {
+        startHistoryBackfill(connectedSocket);
+    }
+}
+
+function completeInitialSync() {
+    if (initialSyncComplete || !connectedSocket) {
+        return;
+    }
+
+    initialSyncComplete = true;
+    initialSyncTimer = null;
+
+    emitSnapshot();
+    emit("connection", {
+        status: "connected",
+    });
+    emitSync("synced");
+    startSyncLoop();
+    saveSnapshot().catch(() => {});
+
+    if (activeChatId) {
+        markChatRead(activeChatId).catch(error => {
+            log(`Error marking active chat as read: ${error.message}`);
+        });
+    }
+}
+
+function startHistoryBackfill(sock) {
+    if (!sock || initialSyncComplete) return;
+
+    const chatIds = [...chats.keys()]
+        .filter(isBackfillChat)
+        .sort((left, right) => recentChatTimestamp(right) - recentChatTimestamp(left));
+
+    backfillJobs = chatIds.map(chatId => ({
+        chatId,
+        attempts: 0,
+    }));
+    backfillInFlight.clear();
+    backfillPending = 0;
+    backfillDone = 0;
+    backfillTotal = backfillJobs.length;
+    backfillStartedAt = Date.now();
+    backfillActive = true;
+
+    if (!backfillJobs.length) {
+        backfillActive = false;
+        completeInitialSync();
+        return;
+    }
+
+    log(`History backfill started for ${backfillJobs.length} chats.`);
+    emitSync("syncing", "Loading full history...");
+    pumpBackfill();
+}
+
+function pumpBackfill() {
+    if (!backfillActive) return;
+
+    if (!connectedSocket) {
+        abortHistoryBackfill();
+        return;
+    }
+
+    if (Date.now() - backfillStartedAt > BACKFILL_MAX_DURATION_MS) {
+        log("History backfill time limit reached.");
+        finishHistoryBackfill();
+        return;
+    }
+
+    while (backfillInFlight.size < BACKFILL_CONCURRENCY && backfillJobs.length) {
+        const job = backfillJobs.shift();
+        requestHistoryPage(job);
+    }
+
+    if (
+        backfillInFlight.size === 0
+        && backfillJobs.length === 0
+        && backfillPending === 0
+    ) {
+        finishHistoryBackfill();
+    }
+}
+
+function requestHistoryPage(job) {
+    if (!backfillActive || !connectedSocket) return;
+
+    if (job.attempts >= BACKFILL_MAX_REQUESTS_PER_CHAT) {
+        pumpBackfill();
+        return;
+    }
+
+    const chatId = job.chatId;
+    const oldest = oldestMessageForChat(chatId);
+    const chat = chats.get(findChatKey(chatId));
+    let key;
+    let timestamp;
+
+    if (oldest?.key?.id && oldest.key.remoteJid) {
+        key = oldest.key;
+        timestamp = messageTimestampOf(oldest);
+    } else {
+        key = {
+            remoteJid: chatId,
+            fromMe: false,
+            id: "0",
+        };
+        timestamp = Number(normalizeTimestamp(chat?.conversationTimestamp ?? 0))
+            || Math.floor(Date.now() / 1000);
+    }
+
+    const beforeCount = chatMessagesFor(chatId).length;
+    const beforeOldest = oldest ? messageTimestampOf(oldest) : 0;
+    job.attempts++;
+
+    const entry = {
+        job,
+        beforeCount,
+        beforeOldest,
+        timer: null,
+        settled: false,
+    };
+
+    backfillInFlight.set(chatId, entry);
+    entry.timer = setTimeout(() => {
+        if (entry.settled) return;
+
+        entry.settled = true;
+        backfillInFlight.delete(chatId);
+        backfillDone++;
+        pumpBackfill();
+    }, BACKFILL_TIMEOUT_MS);
+
+    connectedSocket.fetchMessageHistory(
+        BACKFILL_PAGE_SIZE,
+        key,
+        timestamp * 1000
+    ).catch(error => {
+        if (entry.settled) return;
+
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        backfillInFlight.delete(chatId);
+        backfillDone++;
+        log(`History backfill error ${chatId}: ${error.message}`);
+        pumpBackfill();
+    });
+}
+
+function handleBackfillHistorySet() {
+    if (!backfillActive) return;
+
+    for (const [chatId, entry] of [...backfillInFlight]) {
+        if (entry.settled) continue;
+
+        const list = chatMessagesFor(chatId);
+        const oldest = list.length ? messageTimestampOf(list[0]) : 0;
+        const gotNew = list.length > entry.beforeCount
+            || (oldest > 0 && (entry.beforeOldest === 0 || oldest < entry.beforeOldest));
+
+        if (!gotNew) continue;
+
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        backfillInFlight.delete(chatId);
+        backfillPending++;
+
+        setTimeout(() => {
+            backfillPending = Math.max(0, backfillPending - 1);
+
+            if (!backfillActive) return;
+
+            if (entry.job.attempts < BACKFILL_MAX_REQUESTS_PER_CHAT) {
+                backfillJobs.unshift(entry.job);
+            } else {
+                backfillDone++;
+            }
+
+            pumpBackfill();
+        }, 400);
+    }
+
+    emitSync("syncing", "Loading full history...");
+}
+
+function finishHistoryBackfill() {
+    if (!backfillActive) return;
+
+    backfillActive = false;
+
+    for (const entry of backfillInFlight.values()) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+    }
+
+    backfillInFlight.clear();
+    backfillJobs = [];
+    backfillPending = 0;
+    log(`History backfill finished: ${messages.size} messages.`);
+    completeInitialSync();
+}
+
+function abortHistoryBackfill() {
+    if (!backfillActive) return;
+
+    backfillActive = false;
+
+    for (const entry of backfillInFlight.values()) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+    }
+
+    backfillInFlight.clear();
+    backfillJobs = [];
+    backfillPending = 0;
+    backfillDone = 0;
+    backfillTotal = 0;
+}
+
+function queueHistoryFlush() {
+    clearTimeout(historyFlushTimer);
+    historyFlushTimer = setTimeout(async () => {
+        historyFlushTimer = null;
+        emitSnapshot();
+        emitSync("synced");
+        await saveSnapshot();
+    }, HISTORY_FLUSH_MS);
+}
+
+function queueAppendFlush() {
+    clearTimeout(appendFlushTimer);
+    appendFlushTimer = setTimeout(() => {
+        appendFlushTimer = null;
+
+        if (!pendingAppendMessages.length) {
+            return;
+        }
+
+        const batch = pendingAppendMessages.splice(0);
+
+        emit("messages.upsert", {
+            messages: batch,
+            type: "append",
+        });
+        emitSync("synced");
+    }, HISTORY_FLUSH_MS);
+}
+
+function markSyncActivity(message = "") {
+    emitSync("syncing", message);
+    scheduleSynced();
+}
+
+async function runSyncCycle() {
+    if (!connectedSocket) {
+        return;
+    }
+
+    try {
+        if (typeof connectedSocket.resyncAppState === "function") {
+            await connectedSocket.resyncAppState(ALL_WA_PATCH_NAMES, false);
+        }
+
+        emitSync("synced");
+    } catch (error) {
+        log(`Sync cycle error: ${error.message}`);
+        emitSync("offline", "Sync failed");
+    }
+}
+
+function startSyncLoop() {
+    if (syncInterval) {
+        return;
+    }
+
+    runSyncCycle();
+    syncInterval = setInterval(runSyncCycle, SYNC_INTERVAL_MS);
+}
+
+async function requestFullHistorySync(sock) {
+    if (!sock) {
+        return;
+    }
+
+    const now = Date.now();
+
+    if (now - lastFullSyncRequestAt < FULL_SYNC_INTERVAL_MS) {
+        return;
+    }
+
+    lastFullSyncRequestAt = now;
+
+    try {
+        await sock.sendPeerDataOperationMessage({
+            peerDataOperationRequestType:
+                proto.Message.PeerDataOperationRequestType
+                    .FULL_HISTORY_SYNC_ON_DEMAND,
+            fullHistorySyncOnDemandRequest: {
+                requestMetadata: {
+                    requestId: `wspterm-${now}`,
+                },
+                historySyncConfig: {
+                    fullSyncDaysLimit: 30,
+                    fullSyncSizeMbLimit: 200,
+                    storageQuotaMb: 1024,
+                    inlineInitialPayloadInE2EeMsg: true,
+                    recentSyncDaysLimit: 30,
+                    supportCallLogHistory: true,
+                    supportGroupHistory: true,
+                    onDemandReady: true,
+                    completeOnDemandReady: true,
+                },
+            },
+        });
+        log("Requested full history sync from phone.");
+    } catch (error) {
+        log(`Full history sync request failed: ${error.message}`);
+    }
 }
 
 function emit(type, data) {
@@ -71,9 +509,21 @@ function emit(type, data) {
         const output = JSON.stringify(
             { type, data },
             (_key, value) => {
-                return typeof value === "bigint"
-                    ? value.toString()
-                    : value;
+                if (typeof value === "bigint") {
+                    return value.toString();
+                }
+
+                if (
+                    value
+                    && typeof value === "object"
+                    && typeof value.low === "number"
+                    && value.high !== undefined
+                    && "unsigned" in value
+                ) {
+                    return normalizeTimestamp(value);
+                }
+
+                return value;
             }
         );
 
@@ -96,12 +546,19 @@ function normalizeUnreadCount(value) {
 function normalizeChat(chat) {
     if (!chat) return chat;
 
-    if (chat.unreadCount === undefined) return chat;
+    const normalized = { ...chat };
 
-    return {
-        ...chat,
-        unreadCount: normalizeUnreadCount(chat.unreadCount),
-    };
+    if (normalized.unreadCount !== undefined) {
+        normalized.unreadCount = normalizeUnreadCount(normalized.unreadCount);
+    }
+
+    if (normalized.conversationTimestamp !== undefined) {
+        normalized.conversationTimestamp = normalizeTimestamp(
+            normalized.conversationTimestamp
+        );
+    }
+
+    return normalized;
 }
 
 function mergeItems(target, items) {
@@ -190,6 +647,12 @@ function mergeMessages(items) {
                 ...message.key,
             },
         };
+
+        if (merged.messageTimestamp !== undefined) {
+            merged.messageTimestamp = normalizeTimestamp(
+                merged.messageTimestamp
+            );
+        }
 
         messages.set(id, merged);
 
@@ -584,7 +1047,7 @@ function enqueueMedia(sock, message) {
 }
 
 function drainMediaQueue() {
-    while (activeMediaDownloads < 2 && mediaQueue.length) {
+    while (activeMediaDownloads < 4 && mediaQueue.length) {
         const job = mediaQueue.shift();
         queuedMedia.delete(job.id);
         downloadingMedia.add(job.id);
@@ -1746,7 +2209,21 @@ async function start() {
 
             log(`Total unique messages: ${messages.size}`);
 
-            emitSnapshot();
+            if (!initialSyncComplete) {
+                if (backfillActive) {
+                    handleBackfillHistorySet();
+                    await saveSnapshot();
+                    return;
+                }
+
+                emitSync("syncing", "Syncing all messages...");
+                scheduleInitialSyncFinish();
+                await saveSnapshot();
+                return;
+            }
+
+            emitSync("syncing", "Syncing history...");
+            queueHistoryFlush();
             await saveSnapshot();
         });
 
@@ -1768,14 +2245,29 @@ async function start() {
 
                 log("WhatsApp connected.");
 
-                emit("connection", {
-                    status: "connected",
-                });
+                if (!initialSyncComplete) {
+                    emitSync("syncing", "Syncing all messages...");
+                    scheduleInitialSyncFinish();
+                    requestFullHistorySync(sock);
 
-                if (activeChatId) {
-                    markChatRead(activeChatId).catch(error => {
-                        log(`Error marking active chat as read: ${error.message}`);
+                    if (activeChatId) {
+                        markChatRead(activeChatId).catch(error => {
+                            log(`Error marking active chat as read: ${error.message}`);
+                        });
+                    }
+                } else {
+                    emit("connection", {
+                        status: "connected",
                     });
+                    startSyncLoop();
+                    markSyncActivity("Syncing messages...");
+                    requestFullHistorySync(sock);
+
+                    if (activeChatId) {
+                        markChatRead(activeChatId).catch(error => {
+                            log(`Error marking active chat as read: ${error.message}`);
+                        });
+                    }
                 }
             }
 
@@ -1783,6 +2275,17 @@ async function start() {
                 if (connectedSocket === sock) {
                     connectedSocket = null;
                 }
+
+                emitSync("offline", "Connection lost");
+
+                if (syncSettleTimer) {
+                    clearTimeout(syncSettleTimer);
+                    syncSettleTimer = null;
+                }
+
+                clearTimeout(initialSyncTimer);
+                initialSyncTimer = null;
+                abortHistoryBackfill();
 
                 const code =
                     lastDisconnect?.error?.output?.statusCode;
@@ -1796,6 +2299,12 @@ async function start() {
 
                 if (code === DisconnectReason.loggedOut) {
                     log("Session logged out. It will not reconnect.");
+
+                    if (syncInterval) {
+                        clearInterval(syncInterval);
+                        syncInterval = null;
+                    }
+
                     return;
                 }
 
@@ -1826,6 +2335,32 @@ async function start() {
             );
 
             log(`Total unique messages: ${messages.size}`);
+
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
+
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
+            if (event.type === "append") {
+                pendingAppendMessages.push(...received);
+                emitSync("syncing", "Syncing history...");
+                queueAppendFlush();
+                await saveSnapshot();
+                return;
+            }
+
+            markSyncActivity("Syncing messages...");
 
             emit("messages.upsert", {
                 messages: received,
@@ -1883,31 +2418,117 @@ async function start() {
         sock.ev.on("messages.update", async updates => {
             updateMessages(updates);
 
-            emit("messages.update", updates);
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
 
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
+            emit("messages.update", updates);
+            markSyncActivity("Syncing messages...");
             await saveSnapshot();
         });
 
         sock.ev.on("chats.upsert", async items => {
             mergeChats(items);
+
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
+
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
             emit("chats.upsert", items.map(normalizeChat));
+            markSyncActivity("Syncing chats...");
             await saveSnapshot();
         });
 
         sock.ev.on("chats.update", async items => {
             mergeChats(items);
+
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
+
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
             emit("chats.update", items.map(normalizeChat));
+            markSyncActivity("Syncing chats...");
             await saveSnapshot();
         });
 
         sock.ev.on("contacts.upsert", async items => {
             mergeItems(contacts, items);
+
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
+
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
             emit("contacts.upsert", items);
             await saveSnapshot();
         });
 
         sock.ev.on("contacts.update", async items => {
             mergeItems(contacts, items);
+
+            if (!initialSyncComplete) {
+                emitSync(
+                    "syncing",
+                    backfillActive
+                        ? "Loading full history..."
+                        : "Syncing all messages..."
+                );
+
+                if (!backfillActive) {
+                    scheduleInitialSyncFinish();
+                }
+
+                await saveSnapshot();
+                return;
+            }
+
             emit("contacts.update", items);
             await saveSnapshot();
         });
@@ -1927,7 +2548,7 @@ if (!IS_LITE) {
     await loadStickerFavorites();
 }
 
-emitSnapshot();
+emitSync("syncing", "Connecting to WhatsApp...");
 
 start().catch(error => {
     log(`Fatal error: ${error.stack ?? error}`);

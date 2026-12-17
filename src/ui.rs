@@ -14,18 +14,24 @@ use ratatui_image::Image as StickerWidget;
 
 use crate::{App, Edition, Screen, Tab, image_caption, is_image_text, is_sticker_text};
 
-const GREEN: Color = Color::Rgb(112, 205, 151);
+const GREEN: Color = Color::Rgb(37, 211, 102);
+const ACCENT: Color = Color::Rgb(96, 165, 250);
+const WARNING: Color = Color::Rgb(245, 190, 92);
+const DANGER: Color = Color::Rgb(255, 107, 107);
 
-const BACKGROUND: Color = Color::Rgb(17, 18, 20);
-const PANEL: Color = Color::Rgb(28, 29, 32);
-const PANEL_LIGHT: Color = Color::Rgb(39, 40, 44);
+const BACKGROUND: Color = Color::Rgb(11, 12, 15);
+const PANEL: Color = Color::Rgb(18, 20, 25);
+const PANEL_LIGHT: Color = Color::Rgb(26, 29, 36);
+const SELECTED: Color = Color::Rgb(32, 37, 46);
 
-const BORDER: Color = Color::Rgb(55, 56, 62);
-const TEXT: Color = Color::Rgb(245, 245, 247);
-const MUTED: Color = Color::Rgb(145, 146, 153);
+const BORDER: Color = Color::Rgb(46, 51, 62);
+const TEXT: Color = Color::Rgb(238, 241, 246);
+const MUTED: Color = Color::Rgb(139, 147, 162);
 
-const INCOMING: Color = Color::Rgb(43, 44, 49);
-const OUTGOING: Color = Color::Rgb(47, 105, 77);
+const INCOMING: Color = Color::Rgb(30, 33, 41);
+const OUTGOING: Color = Color::Rgb(20, 70, 50);
+const INCOMING_BORDER: Color = Color::Rgb(54, 60, 73);
+const OUTGOING_BORDER: Color = Color::Rgb(34, 124, 83);
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
 
@@ -40,6 +46,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     match app.screen {
+        Screen::Loading => render_loading(frame, area, app),
         Screen::Home => render_home(frame, area, app),
         Screen::Conversation => render_conversation(frame, area, app),
         Screen::Linking => render_linking(frame, area, app),
@@ -155,19 +162,17 @@ fn render_home(frame: &mut Frame, area: Rect, app: &App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
         .split(area);
 
     render_header(frame, layout[0], app, area.width);
-    render_tabs(frame, layout[1], app, area.width);
-    render_search(frame, layout[2], app);
-    render_content(frame, layout[3], app);
-    render_footer(frame, layout[4], app);
+    render_search(frame, layout[1], app);
+    render_content(frame, layout[2], app);
+    render_footer(frame, layout[3], app);
 }
 
 fn input_height(app: &App, width: u16) -> u16 {
@@ -188,7 +193,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, app: &App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
@@ -201,12 +206,118 @@ fn render_conversation(frame: &mut Frame, area: Rect, app: &App) {
     render_conversation_footer(frame, layout[3], app);
 }
 
+fn render_loading(frame: &mut Frame, area: Rect, app: &App) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(10),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    let panel_width = area.width.saturating_sub(8).clamp(34, 64).min(area.width);
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(panel_width),
+            Constraint::Min(0),
+        ])
+        .split(layout[1]);
+
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as usize;
+    let bar_width = 34usize;
+    let cycle = bar_width + 12;
+    let head = (millis / 70) % cycle;
+    let start = head.saturating_sub(10);
+    let end = head.min(bar_width);
+    let mut bar = String::with_capacity(bar_width);
+
+    for index in 0..bar_width {
+        if index >= start && index < end {
+            bar.push('█');
+        } else {
+            bar.push('░');
+        }
+    }
+
+    let status = match app.sync_state.as_str() {
+        "offline" => "Connection lost — waiting to reconnect",
+        "synced" => "Finishing up",
+        "connecting" => "Connecting to WhatsApp",
+        _ if !app.sync_message.is_empty() => app.sync_message.as_str(),
+        _ => "Syncing all messages",
+    };
+    let counts = if app.sync_messages > 0 || app.sync_chats > 0 {
+        format!(
+            "{} messages · {} chats",
+            app.sync_messages,
+            app.sync_chats
+        )
+    } else {
+        "Preparing your chats".to_string()
+    };
+    let progress_line = if app.backfill_total > 0 {
+        format!(
+            "{} / {} chats checked",
+            app.backfill_done,
+            app.backfill_total
+        )
+    } else {
+        "Loading everything at once...".to_string()
+    };
+
+    let content = Paragraph::new(vec![
+        Line::from(Span::styled(
+            "WspTerm",
+            Style::default()
+                .fg(GREEN)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            status,
+            Style::default()
+                .fg(TEXT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            bar,
+            Style::default().fg(GREEN).bg(PANEL),
+        )),
+        Line::from(Span::styled(
+            counts,
+            Style::default().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            progress_line,
+            Style::default().fg(MUTED),
+        )),
+    ])
+    .alignment(Alignment::Center)
+    .style(Style::default().bg(PANEL))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL))
+            .padding(Padding::uniform(1)),
+    );
+
+    frame.render_widget(content, horizontal[1]);
+}
+
 fn render_linking(frame: &mut Frame, area: Rect, app: &App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
@@ -216,14 +327,14 @@ fn render_linking(frame: &mut Frame, area: Rect, app: &App) {
 
     let instructions = Paragraph::new(vec![
         Line::from(Span::styled(
-            "LINK DEVICE",
+            "Link your WhatsApp",
             Style::default()
                 .fg(GREEN)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
             app.connection_status.as_str(),
-            Style::default().fg(TEXT),
+            Style::default().fg(MUTED),
         )),
     ])
     .alignment(Alignment::Center)
@@ -278,128 +389,174 @@ fn render_small_screen(frame: &mut Frame, area: Rect) {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App, width: u16) {
-    let subtitle = if width >= 55 {
-        "  MESSAGING CLIENT"
+    frame.render_widget(
+        Block::default().style(Style::default().bg(PANEL)),
+        area,
+    );
+
+    let right_width = if width >= 84 {
+        46
+    } else if width >= 60 {
+        34
     } else {
-        ""
-    };
-    let total_unread = app.total_unread();
-    let mut spans = vec![
+        20
+    }
+    .min(width);
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(right_width),
+        ])
+        .split(area);
+
+    let mut left = vec![
         Span::styled(
-            " Wsp",
+            "  Wsp",
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "Term",
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            subtitle,
-            Style::default().fg(MUTED),
-        ),
     ];
 
+    if app.screen == Screen::Home {
+        let tabs: Vec<(Tab, &str)> = if app.edition == Edition::Lite {
+            vec![(Tab::Chats, "Chats")]
+        } else {
+            vec![(Tab::Chats, "Chats"), (Tab::Llamadas, "Calls")]
+        };
+
+        left.push(Span::styled(
+            "   ",
+            Style::default().fg(BORDER),
+        ));
+
+        for (index, (tab, label)) in tabs.iter().enumerate() {
+            if index > 0 {
+                left.push(Span::styled(" ", Style::default().bg(PANEL)));
+            }
+
+            let selected = app.active_tab == *tab;
+
+            left.push(Span::styled(
+                format!(" {label} "),
+                if selected {
+                    Style::default()
+                        .fg(GREEN)
+                        .bg(SELECTED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(MUTED).bg(PANEL)
+                },
+            ));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(left)).style(Style::default().bg(PANEL)),
+        chunks[0],
+    );
+
+    let mut right = Vec::new();
+    let total_unread = app.total_unread();
+
     if total_unread > 0 {
-        spans.push(Span::styled(
-            format!("  {} unread", total_unread),
+        right.push(Span::styled(
+            format!(" {} unread ", total_unread),
             Style::default()
-                .fg(Color::Rgb(20, 20, 20))
+                .fg(BACKGROUND)
                 .bg(GREEN)
                 .add_modifier(Modifier::BOLD),
         ));
+        right.push(Span::styled(" ", Style::default().bg(PANEL)));
     }
 
-    let header = Paragraph::new(Line::from(spans))
-    .style(Style::default().bg(PANEL))
-    .block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(BORDER)),
+    let (dot_color, sync_label) = match app.sync_state.as_str() {
+        "synced" => {
+            let age = relative_time(app.last_sync);
+            let base = if age.is_empty() || age == "now" {
+                "Synced now".to_string()
+            } else {
+                format!("Synced {age} ago")
+            };
+            let label = if width >= 84 && app.sync_messages > 0 {
+                format!("{base} · {} msgs", app.sync_messages)
+            } else {
+                base
+            };
+
+            (GREEN, label)
+        }
+        "syncing" => (WARNING, "Syncing...".to_string()),
+        "offline" => (DANGER, "Offline".to_string()),
+        _ => (MUTED, "Connecting...".to_string()),
+    };
+
+    right.push(Span::styled("● ", Style::default().fg(dot_color)));
+    right.push(Span::styled(
+        sync_label,
+        Style::default().fg(if app.sync_state == "synced" { MUTED } else { dot_color }),
+    ));
+    right.push(Span::styled("  ", Style::default().bg(PANEL)));
+
+    frame.render_widget(
+        Paragraph::new(Line::from(right))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(PANEL)),
+        chunks[1],
     );
-
-    frame.render_widget(header, area);
-}
-fn render_tabs(frame: &mut Frame, area: Rect, app: &App, width: u16) {
-    let compact = width < 42;
-    let labels: Vec<&str> = if app.edition == Edition::Lite {
-        vec!["  Chats  "]
-    } else if compact {
-        vec!["Chats", "Calls"]
-    } else {
-        vec!["  Chats  ", "  Calls  "]
-    };
-    let tabs: Vec<Tab> = if app.edition == Edition::Lite {
-        vec![Tab::Chats]
-    } else {
-        vec![Tab::Chats, Tab::Llamadas]
-    };
-
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(
-            (0..tabs.len())
-                .map(|_| Constraint::Ratio(1, tabs.len() as u32))
-                .collect::<Vec<_>>(),
-        )
-        .split(area);
-
-    for (index, tab) in tabs.iter().enumerate() {
-        let selected = app.active_tab == *tab;
-
-        let label = Paragraph::new(vec![
-            Line::from(Span::styled(
-                labels[index],
-                Style::default()
-                    .fg(if selected { GREEN } else { MUTED })
-                    .add_modifier(if selected {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            )),
-            Line::from(Span::styled(
-                if selected { "━━━━" } else { "    " },
-                Style::default().fg(if selected { GREEN } else { PANEL }),
-            )),
-        ])
-        .alignment(Alignment::Center)
-        .style(Style::default().bg(PANEL));
-
-        frame.render_widget(label, chunks[index]);
-    }
 }
 
 fn render_search(frame: &mut Frame, area: Rect, app: &App) {
-    let content = if app.search_active {
-        format!("  Search: {}_", app.search_query)
-    } else if app.search_query.is_empty() {
-        "  Search chats and contacts...".to_string()
-    } else {
-        format!("  {}", app.search_query)
-    };
+    let mut spans = vec![Span::styled(
+        "  /  ",
+        Style::default()
+            .fg(if app.search_active { GREEN } else { MUTED })
+            .bg(PANEL_LIGHT)
+            .add_modifier(Modifier::BOLD),
+    )];
 
-    let search = Paragraph::new(content)
-        .style(
-            Style::default()
-                .fg(if app.search_active { TEXT } else { MUTED })
-                .bg(PANEL_LIGHT),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(
-                    if app.search_active { GREEN } else { BORDER }
-                ))
-                .style(Style::default().bg(PANEL_LIGHT)),
-        );
+    if app.search_active {
+        spans.push(Span::styled(
+            app.search_query.clone(),
+            Style::default().fg(TEXT).bg(PANEL_LIGHT),
+        ));
+        spans.push(Span::styled(
+            "_",
+            Style::default().fg(GREEN).bg(PANEL_LIGHT),
+        ));
+    } else if app.search_query.is_empty() {
+        spans.push(Span::styled(
+            "Search chats and contacts...",
+            Style::default().fg(MUTED).bg(PANEL_LIGHT),
+        ));
+    } else {
+        spans.push(Span::styled(
+            app.search_query.clone(),
+            Style::default().fg(TEXT).bg(PANEL_LIGHT),
+        ));
+    }
+
+    let search = Paragraph::new(Line::from(spans))
+        .style(Style::default().bg(PANEL_LIGHT));
 
     frame.render_widget(search, area);
 }
 fn render_content(frame: &mut Frame, area: Rect, app: &App) {
+    let active_tab = if app.edition == Edition::Lite {
+        Tab::Chats
+    } else {
+        app.active_tab
+    };
+    let panel_title = match active_tab {
+        Tab::Chats => "  Chats  ",
+        Tab::Llamadas => "  Calls  ",
+    };
     let block = Block::default()
         .title(Span::styled(
-            "  WSPTERM  ",
+            panel_title,
             Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -408,12 +565,6 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().bg(PANEL));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let active_tab = if app.edition == Edition::Lite {
-        Tab::Chats
-    } else {
-        app.active_tab
-    };
 
     let (title, description) = match active_tab {
         Tab::Chats => {
@@ -465,12 +616,12 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
 
 fn avatar_color(name: &str) -> Color {
     const COLORS: [Color; 6] = [
-        Color::Rgb(112, 160, 205),
-        Color::Rgb(174, 133, 205),
-        Color::Rgb(205, 145, 112),
-        Color::Rgb(112, 180, 155),
-        Color::Rgb(205, 125, 145),
-        Color::Rgb(185, 175, 112),
+        ACCENT,
+        Color::Rgb(167, 139, 250),
+        Color::Rgb(251, 146, 60),
+        Color::Rgb(45, 212, 191),
+        Color::Rgb(244, 114, 182),
+        Color::Rgb(250, 204, 21),
     ];
 
     let hash = name.bytes().fold(0usize, |acc, byte| {
@@ -549,8 +700,9 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let width = area.width as usize;
     let visible = app.visible_chat_indices();
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(visible.len() * 2);
 
     for (position, chat_index) in visible.iter().enumerate() {
         let Some(chat) = app.chats.get(*chat_index) else {
@@ -558,11 +710,9 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
         };
 
         let selected = position == app.selected_index;
-        let background = if selected { PANEL_LIGHT } else { PANEL };
-
+        let background = if selected { SELECTED } else { PANEL };
         let (preview, time) = chat_preview(app, &chat.id);
         let color = avatar_color(&chat.name);
-
         let initial = chat
             .name
             .chars()
@@ -570,29 +720,30 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
             .unwrap_or('?')
             .to_uppercase()
             .to_string();
-
         let unread = chat.unread;
-        let badge_width = if unread > 0 {
-            format!(" {} ", unread).chars().count() + 2
+        let badge = if unread > 0 {
+            format!(" {} ", unread)
         } else {
-            0
+            String::new()
         };
+        let time_part = if time.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", time)
+        };
+        let reserved = 2 + 3 + 1 + badge.chars().count() + time_part.chars().count() + 2;
         let name = truncate_text(
             &chat.name,
-            (area.width as usize)
-                .saturating_sub(20 + badge_width)
-                .max(1),
-        );
-
-        let preview = truncate_text(
-            &preview,
-            (area.width as usize)
-                .saturating_sub(20 + badge_width)
-                .max(1),
+            width.saturating_sub(reserved).max(1),
         );
 
         let mut row = vec![
-            Span::styled("  ", Style::default().bg(background)),
+            Span::styled(
+                if selected { "▌ " } else { "  " },
+                Style::default()
+                    .fg(if selected { GREEN } else { background })
+                    .bg(background),
+            ),
             Span::styled(
                 format!(" {} ", initial),
                 Style::default()
@@ -600,8 +751,9 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
                     .bg(color)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(" ", Style::default().bg(background)),
             Span::styled(
-                format!("  {}", name),
+                name,
                 Style::default()
                     .fg(if selected { GREEN } else { TEXT })
                     .bg(background)
@@ -611,23 +763,37 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
 
         if unread > 0 {
             row.push(Span::styled(
-                format!(" {} ", unread),
+                badge,
                 Style::default()
-                    .fg(Color::Rgb(20, 20, 20))
+                    .fg(BACKGROUND)
                     .bg(GREEN)
                     .add_modifier(Modifier::BOLD),
             ));
         }
 
-        row.push(Span::styled(
-            format!("  {}", time),
-            Style::default().fg(MUTED).bg(background),
-        ));
+        let used: usize = row
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum();
+        let pad = width
+            .saturating_sub(used + time_part.chars().count())
+            .max(1);
+
+        row.push(Span::styled(" ".repeat(pad), Style::default().bg(background)));
+
+        if !time_part.is_empty() {
+            row.push(Span::styled(
+                time_part,
+                Style::default().fg(MUTED).bg(background),
+            ));
+        }
 
         lines.push(Line::from(row));
 
-        lines.push(Line::from(vec![
-            Span::styled("       ", Style::default().bg(background)),
+        let preview = truncate_text(&preview, width.saturating_sub(6).max(1));
+        let used_preview = 5 + preview.chars().count();
+        let mut second = vec![
+            Span::styled("     ", Style::default().bg(background)),
             Span::styled(
                 preview,
                 Style::default()
@@ -639,19 +805,20 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
                         Modifier::empty()
                     }),
             ),
-        ]));
+        ];
 
-        lines.push(Line::from(Span::styled(
-            "─".repeat(area.width as usize),
-            Style::default().fg(BORDER).bg(PANEL),
-        )));
+        second.push(Span::styled(
+            " ".repeat(width.saturating_sub(used_preview).max(1)),
+            Style::default().bg(background),
+        ));
+
+        lines.push(Line::from(second));
     }
 
     let visible_height = area.height as usize;
-    let selected_line = app.selected_index.saturating_mul(3);
-
+    let selected_line = app.selected_index.saturating_mul(2);
     let scroll = selected_line
-        .saturating_sub(visible_height.saturating_sub(3))
+        .saturating_sub(visible_height.saturating_sub(2))
         .min(u16::MAX as usize) as u16;
 
     let list = Paragraph::new(lines)
@@ -930,10 +1097,18 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(footer, layout[2]);
 }
 fn render_conversation_header(frame: &mut Frame, area: Rect, app: &App) {
-    let name = app
-        .selected_chat()
+    let chat = app.selected_chat();
+    let name = chat
         .map(|chat| chat.name.as_str())
         .unwrap_or("Conversation");
+    let color = avatar_color(name);
+    let initial = name
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let count = app.selected_messages().len();
 
     let block = Block::default()
         .borders(Borders::BOTTOM)
@@ -948,32 +1123,55 @@ fn render_conversation_header(frame: &mut Frame, area: Rect, app: &App) {
         width: area.width,
         height: area.height.saturating_sub(1),
     };
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(4),
+            Constraint::Min(0),
+            Constraint::Length(14),
+        ])
+        .split(inner);
 
-    let title = Paragraph::new(name)
-        .alignment(Alignment::Center)
-        .style(
-            Style::default()
-                .fg(TEXT)
-                .add_modifier(Modifier::BOLD),
-        );
+    frame.render_widget(
+        Paragraph::new(" ‹ ")
+            .style(
+                Style::default()
+                    .fg(GREEN)
+                    .bg(PANEL)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        chunks[0],
+    );
 
-    frame.render_widget(title, inner);
+    frame.render_widget(
+        Paragraph::new(format!(" {} ", initial))
+            .style(
+                Style::default()
+                    .fg(TEXT)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        chunks[1],
+    );
 
-    let back = Paragraph::new("‹")
-        .style(
-            Style::default()
-                .fg(GREEN)
-                .add_modifier(Modifier::BOLD),
-        );
+    frame.render_widget(
+        Paragraph::new(format!("  {}", name))
+            .style(
+                Style::default()
+                    .fg(TEXT)
+                    .bg(PANEL)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        chunks[2],
+    );
 
-    let back_area = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y,
-        width: 3.min(area.width),
-        height: inner.height,
-    };
-
-    frame.render_widget(back, back_area);
+    frame.render_widget(
+        Paragraph::new(format!("{} msgs ", count))
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(MUTED).bg(PANEL)),
+        chunks[3],
+    );
 }
 fn message_status(status: u8) -> (&'static str, Color) {
     match status {
@@ -1540,13 +1738,13 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                     let lines = message_lines(message, app, background);
 
                     let border_color = if message.from_me {
-                        OUTGOING
+                        OUTGOING_BORDER
                     } else {
-                        INCOMING
+                        INCOMING_BORDER
                     };
 
                     let bubble = Paragraph::new(Text::from(lines))
-                        .style(Style::default().fg(TEXT).bg(BACKGROUND))
+                        .style(Style::default().fg(TEXT).bg(background))
                         .scroll((skipped_rows, 0))
                         .wrap(Wrap { trim: true })
                         .block(
@@ -1554,7 +1752,7 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                                 .borders(Borders::ALL)
                                 .border_type(BorderType::Rounded)
                                 .border_style(Style::default().fg(border_color))
-                                .style(Style::default().bg(BACKGROUND))
+                                .style(Style::default().bg(background))
                                 .padding(Padding::new(1, 1, 0, 0)),
                         );
 
@@ -1613,6 +1811,7 @@ fn render_message_input(frame: &mut Frame, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(border_color))
                 .padding(Padding::new(1, 1, 0, 0)),
         );
@@ -1624,9 +1823,9 @@ fn render_conversation_footer(frame: &mut Frame, area: Rect, app: &App) {
     let text = if !app.send_status.is_empty() {
         format!(" {} ", app.send_status)
     } else if app.edition == crate::Edition::Lite {
-        " ↑↓ move | PgUp/PgDn | ENTER send | ESC back ".to_string()
+        " ↑↓ scroll · ENTER send · ESC back ".to_string()
     } else {
-        " ↑↓ move | PgUp/PgDn | ENTER send | TAB stickers | CTRL+O image | ESC back "
+        " ↑↓ scroll · ENTER send · TAB stickers · CTRL+O image · ESC back "
             .to_string()
     };
 
@@ -1651,7 +1850,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if !app.send_status.is_empty() {
         format!(" {} ", app.send_status)
     } else {
-        " ↑↓ select | ENTER open | U unread | DEL/BACKSPACE delete | / search | Q quit | E alias "
+        " ↑↓ select · ENTER open · U unread · DEL delete · / search · Q quit · E alias "
             .to_string()
     };
 

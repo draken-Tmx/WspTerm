@@ -20,6 +20,8 @@ No browser, no Electron, no account changes. Your WhatsApp session stays local i
 - Read and send messages.
 - Unread counters per chat and in the header, with automatic read receipts when opening a conversation and `u` to mark a chat unread.
 - Desktop notifications for new messages in chats that are not open.
+- Continuous synchronization with the linked phone (app-state refresh every 15 seconds plus full history sync requests), with a `Syncing...` / `Synced` indicator and message count in the header, and chats ordered by most recent message.
+- Initial synchronization collects the full snapshot on a loading screen, backfills older chat history from the phone with on-demand history requests, and delivers all chats and messages at once instead of streaming them incrementally; later history sync batches are also flushed together.
 - Send images with a graphical file chooser (`Ctrl+O` or `/image`).
 - View received images and stickers inline when the terminal supports images.
 - Browse and send stickers from your WhatsApp account.

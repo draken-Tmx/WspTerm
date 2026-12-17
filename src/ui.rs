@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ratatui_image::picker::ProtocolType;
 use ratatui_image::Image as StickerWidget;
 
-use crate::{App, Screen, Tab};
+use crate::{App, Edition, Screen, Tab, image_caption, is_image_text, is_sticker_text};
 
 const GREEN: Color = Color::Rgb(112, 205, 151);
 
@@ -68,7 +68,7 @@ let popup = Rect {
 
 let dialog = Paragraph::new(vec![
     Line::from(Span::styled(
-        "Escribí el nombre que querés mostrar:",
+        "Enter the name to display:",
         Style::default().fg(TEXT),
     )),
     Line::from(""),
@@ -78,18 +78,18 @@ let dialog = Paragraph::new(vec![
     )),
     Line::from(""),
     Line::from(Span::styled(
-        "ENTER guardar | ESC cancelar",
+        "ENTER save | ESC cancel",
         Style::default().fg(MUTED),
     )),
     Line::from(Span::styled(
-        "Dejá vacío para recuperar el nombre original.",
+        "Leave empty to restore the original name.",
         Style::default().fg(MUTED),
     )),
 ])
 .block(
     Block::default()
         .title(Span::styled(
-            " EDITAR NOMBRE ",
+            " EDIT NAME ",
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -108,7 +108,7 @@ fn render_delete_confirm(frame: &mut Frame, area: Rect, app: &App) {
     let name = app
         .pending_delete_chat()
         .map(|chat| chat.name.as_str())
-        .unwrap_or("este chat");
+        .unwrap_or("this chat");
 
     let popup_width = area.width.saturating_sub(4).clamp(30, 64).min(area.width);
     let popup_height = 5u16.min(area.height);
@@ -120,7 +120,7 @@ fn render_delete_confirm(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let max_name = popup_width.saturating_sub(6) as usize;
-    let text = format!("¿Eliminar chat con {}?", truncate_text(name, max_name));
+    let text = format!("Delete chat with {}?", truncate_text(name, max_name));
 
     let dialog = Paragraph::new(vec![
         Line::from(Span::styled(
@@ -129,7 +129,7 @@ fn render_delete_confirm(frame: &mut Frame, area: Rect, app: &App) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "ENTER confirmar | ESC cancelar",
+            "ENTER confirm | ESC cancel",
             Style::default().fg(MUTED),
         )),
     ])
@@ -138,7 +138,7 @@ fn render_delete_confirm(frame: &mut Frame, area: Rect, app: &App) {
     .block(
         Block::default()
             .title(Span::styled(
-                " ELIMINAR CHAT ",
+                " DELETE CHAT ",
                 Style::default()
                     .fg(Color::Rgb(255, 100, 100))
                     .add_modifier(Modifier::BOLD),
@@ -217,7 +217,7 @@ fn render_linking(frame: &mut Frame, area: Rect, app: &App) {
 
     let instructions = Paragraph::new(vec![
         Line::from(Span::styled(
-            "VINCULAR DISPOSITIVO",
+            "LINK DEVICE",
             Style::default()
                 .fg(GREEN)
                 .add_modifier(Modifier::BOLD),
@@ -245,7 +245,7 @@ fn render_linking(frame: &mut Frame, area: Rect, app: &App) {
 
     frame.render_widget(qr, layout[2]);
 
-    let footer = Paragraph::new(" ESC volver | Q salir ")
+    let footer = Paragraph::new(" ESC back | Q quit ")
         .alignment(Alignment::Center)
         .style(Style::default().fg(MUTED).bg(PANEL));
 
@@ -260,11 +260,11 @@ fn render_small_screen(frame: &mut Frame, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Terminal demasiado pequeña",
+            "Terminal too small",
             Style::default().fg(TEXT),
         )),
         Line::from(Span::styled(
-            "Agrandá el área de la terminal.",
+            "Resize the terminal window.",
             Style::default().fg(MUTED),
         )),
     ])
@@ -310,26 +310,30 @@ fn render_header(frame: &mut Frame, area: Rect, width: u16) {
 }
 fn render_tabs(frame: &mut Frame, area: Rect, app: &App, width: u16) {
     let compact = width < 42;
-
-    let labels = if compact {
-        ["Chats", "Estados", "Llamadas"]
+    let labels: Vec<&str> = if app.edition == Edition::Lite {
+        vec!["  Chats  "]
+    } else if compact {
+        vec!["Chats", "Statuses", "Calls"]
     } else {
-        ["  Chats  ", "  Estados  ", "  Llamadas  "]
+        vec!["  Chats  ", "  Statuses  ", "  Calls  "]
     };
-
-    let tabs = [Tab::Chats, Tab::Estados, Tab::Llamadas];
+    let tabs: Vec<Tab> = if app.edition == Edition::Lite {
+        vec![Tab::Chats]
+    } else {
+        vec![Tab::Chats, Tab::Estados, Tab::Llamadas]
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
-            Constraint::Percentage(33),
-        ])
+        .constraints(
+            (0..tabs.len())
+                .map(|_| Constraint::Ratio(1, tabs.len() as u32))
+                .collect::<Vec<_>>(),
+        )
         .split(area);
 
-    for index in 0..3 {
-        let selected = app.active_tab == tabs[index];
+    for (index, tab) in tabs.iter().enumerate() {
+        let selected = app.active_tab == *tab;
 
         let label = Paragraph::new(vec![
             Line::from(Span::styled(
@@ -356,9 +360,9 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &App, width: u16) {
 
 fn render_search(frame: &mut Frame, area: Rect, app: &App) {
     let content = if app.search_active {
-        format!("  Buscar: {}_", app.search_query)
+        format!("  Search: {}_", app.search_query)
     } else if app.search_query.is_empty() {
-        "  Buscar conversaciones...".to_string()
+        "  Search chats and contacts...".to_string()
     } else {
         format!("  {}", app.search_query)
     };
@@ -394,7 +398,13 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (title, description) = match app.active_tab {
+    let active_tab = if app.edition == Edition::Lite {
+        Tab::Chats
+    } else {
+        app.active_tab
+    };
+
+    let (title, description) = match active_tab {
         Tab::Chats => {
             if !app.visible_chat_indices().is_empty() {
                 render_chat_list(frame, inner, app);
@@ -403,13 +413,13 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
 
             if !app.search_query.trim().is_empty() {
                 (
-                    "Sin resultados",
-                    "No se encontraron chats ni contactos con esa búsqueda.",
+                    "No results",
+                    "No chats or contacts match your search.",
                 )
             } else {
                 (
-                    "No hay conversaciones",
-                    "Cuando conectemos WhatsApp, tus chats aparecerán acá.",
+                    "No conversations",
+                    "Your chats will appear here once WhatsApp connects.",
                 )
             }
         }
@@ -420,13 +430,13 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
             }
 
             (
-                "Estados",
-                "Los estados disponibles aparecerán acá.",
+                "Statuses",
+                "Statuses will appear here.",
             )
         }
         Tab::Llamadas => (
-            "Llamadas",
-            "Tu historial de llamadas aparecerá acá.",
+            "Calls",
+            "Your call history will appear here.",
         ),
     };
 
@@ -500,10 +510,10 @@ fn relative_time(timestamp: i64) -> String {
     }
 
     match difference {
-        0..=59 => "ahora".to_string(),
+        0..=59 => "now".to_string(),
         60..=3599 => format!("{}m", difference / 60),
         3600..=86399 => format!("{}h", difference / 3600),
-        86400..=172799 => "ayer".to_string(),
+        86400..=172799 => "yesterday".to_string(),
         _ => format!("{}d", difference / 86400),
     }
 }
@@ -526,21 +536,21 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 
 fn chat_preview(app: &App, chat_id: &str) -> (String, String) {
     let Some(messages) = app.messages.get(chat_id) else {
-        return ("Todavía no hay mensajes".to_string(), String::new());
+        return ("No messages yet".to_string(), String::new());
     };
 
     let Some(message) = messages.last() else {
-        return ("Todavía no hay mensajes".to_string(), String::new());
+        return ("No messages yet".to_string(), String::new());
     };
 
     let mut preview = message.text.replace('\n', " ");
 
     if message.from_me {
-        preview = format!("Tu: {}", preview);
+        preview = format!("You: {}", preview);
     }
 
     if preview.trim().is_empty() {
-        preview = "Mensaje".to_string();
+        preview = "Message".to_string();
     }
 
     (preview, relative_time(message.timestamp))
@@ -584,7 +594,6 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
             (area.width as usize).saturating_sub(20).max(1),
         );
 
-        // Primera línea: avatar, nombre y hora.
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default().bg(background)),
             Span::styled(
@@ -607,7 +616,6 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
 
-        // Segunda línea: vista previa.
         lines.push(Line::from(vec![
             Span::styled("       ", Style::default().bg(background)),
             Span::styled(
@@ -616,7 +624,6 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
 
-        // Separador.
         lines.push(Line::from(Span::styled(
             "─".repeat(area.width as usize),
             Style::default().fg(BORDER).bg(PANEL),
@@ -727,7 +734,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let name = app
         .selected_status()
         .map(|status| status.sender_name.as_str())
-        .unwrap_or("Estado");
+        .unwrap_or("Status");
 
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -735,7 +742,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("Estado de {}", name),
+            format!("Status from {}", name),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
     ]))
@@ -749,31 +756,6 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(header, layout[0]);
 
     if let Some(status) = app.selected_status() {
-        let mut lines = vec![
-            Line::from(Span::styled(
-                status.sender_name.clone(),
-                Style::default()
-                    .fg(GREEN)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                relative_time(status.timestamp),
-                Style::default().fg(MUTED),
-            )),
-            Line::from(""),
-        ];
-
-        if let Some(image) = app.stickers.get(&status.id) {
-            lines.extend(sticker_lines(image, PANEL_LIGHT));
-        } else {
-            for line in status.text.split('\n') {
-                lines.push(Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(TEXT),
-                )));
-            }
-        }
-
         let inner = Rect {
             x: layout[1].x.saturating_add(2),
             y: layout[1].y,
@@ -781,24 +763,61 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             height: layout[1].height,
         };
 
-        let content = Paragraph::new(lines)
-            .style(Style::default().bg(PANEL_LIGHT))
-            .wrap(Wrap { trim: false })
-            .scroll((
-                app.status_scroll.min(u16::MAX as usize) as u16,
-                0,
-            ))
-            .block(
-                Block::default()
-                    .style(Style::default().bg(PANEL_LIGHT))
-                    .padding(Padding::new(1, 1, 1, 1)),
-            );
+        if let Some(protocol) = app.media_protocol(&status.id) {
+            let size = protocol.area();
+            let target = Rect {
+                x: inner.x + inner.width.saturating_sub(size.width) / 2,
+                y: inner.y + inner.height.saturating_sub(size.height) / 2,
+                width: size.width.min(inner.width),
+                height: size.height.min(inner.height),
+            };
 
-        frame.render_widget(content, inner);
+            frame.render_widget(StickerWidget::new(protocol), target);
+        } else {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    status.sender_name.clone(),
+                    Style::default()
+                        .fg(GREEN)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    relative_time(status.timestamp),
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(""),
+            ];
+
+            if let Some(image) = app.stickers.get(&status.id) {
+                lines.extend(sticker_lines(image, PANEL_LIGHT));
+            } else {
+                for line in status.text.split('\n') {
+                    lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        Style::default().fg(TEXT),
+                    )));
+                }
+            }
+
+            let content = Paragraph::new(lines)
+                .style(Style::default().bg(PANEL_LIGHT))
+                .wrap(Wrap { trim: false })
+                .scroll((
+                    app.status_scroll.min(u16::MAX as usize) as u16,
+                    0,
+                ))
+                .block(
+                    Block::default()
+                        .style(Style::default().bg(PANEL_LIGHT))
+                        .padding(Padding::new(1, 1, 1, 1)),
+                );
+
+            frame.render_widget(content, inner);
+        }
     }
 
     let footer =
-        Paragraph::new(" ESC volver | ←→ cambiar estado | ↑↓ desplazar ")
+        Paragraph::new(" ESC back | ←→ change status | ↑↓ scroll ")
             .alignment(Alignment::Center)
             .style(Style::default().fg(MUTED).bg(PANEL));
 
@@ -826,7 +845,7 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("Stickers para {}", chat_name),
+            format!("Stickers for {}", chat_name),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
     ]))
@@ -861,7 +880,7 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
 
     let preview_block = Block::default()
         .title(Span::styled(
-            " VISTA PREVIA ",
+            " PREVIEW ",
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -874,12 +893,12 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
     if app.sticker_loading && app.sticker_library.is_empty() {
         let loading = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Cargando stickers de WhatsApp...",
+                "Loading WhatsApp stickers...",
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Se están leyendo tus favoritos y stickers de chats.",
+                "Reading your favorites and chat stickers.",
                 Style::default().fg(MUTED),
             )),
         ])
@@ -899,16 +918,16 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.sticker_library.is_empty() {
         let hint = Paragraph::new(vec![
             Line::from(Span::styled(
-                "No hay stickers en tu cuenta",
+                "No stickers in your account",
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Los stickers de WhatsApp que envíes, recibas",
+                "Stickers you send, receive or mark as",
                 Style::default().fg(MUTED),
             )),
             Line::from(Span::styled(
-                "o marques como favoritos aparecerán acá.",
+                "favorites will appear here.",
                 Style::default().fg(MUTED),
             )),
         ])
@@ -1029,7 +1048,7 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
 
             let error = Paragraph::new(vec![
                 Line::from(Span::styled(
-                    "No se pudo mostrar la vista previa",
+                    "Could not show preview",
                     Style::default().fg(MUTED),
                 )),
                 Line::from(""),
@@ -1062,9 +1081,9 @@ fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
         });
 
     let footer_text = if native_images {
-        " ↑↓ seleccionar | ENTER enviar | ESC volver "
+        " ↑↓ select | ENTER send | ESC back "
     } else {
-        " ↑↓ | ENTER enviar | ESC | Imágenes: activá terminal.integrated.enableImages "
+        " ↑↓ | ENTER send | ESC | Images: enable terminal.integrated.enableImages "
     };
 
     let footer = Paragraph::new(footer_text)
@@ -1077,7 +1096,7 @@ fn render_conversation_header(frame: &mut Frame, area: Rect, app: &App) {
     let name = app
         .selected_chat()
         .map(|chat| chat.name.as_str())
-        .unwrap_or("Conversación");
+        .unwrap_or("Conversation");
 
     let block = Block::default()
         .borders(Borders::BOTTOM)
@@ -1334,18 +1353,36 @@ fn sticker_lines(
     lines
 }
 
+fn image_caption_rows(text: &str, width: usize) -> usize {
+    let caption = image_caption(text);
+
+    if caption.is_empty() {
+        return 0;
+    }
+
+    let width = width.max(1);
+
+    caption
+        .split('\n')
+        .map(|line| line.chars().count().max(1).div_ceil(width))
+        .sum::<usize>()
+        .max(1)
+}
+
 fn message_lines(
     message: &crate::Message,
     app: &App,
     background: Color,
 ) -> Vec<Line<'static>> {
-    if app.edition == crate::Edition::Normal {
-        if app.sticker_protocols.contains_key(&message.id) {
+    if app.edition == Edition::Normal {
+        if app.media_protocol(&message.id).is_some() {
             return Vec::new();
         }
 
-        if let Some(image) = app.stickers.get(&message.id) {
-            return sticker_lines(image, background);
+        if is_sticker_text(&message.text) {
+            if let Some(image) = app.stickers.get(&message.id) {
+                return sticker_lines(image, background);
+            }
         }
     }
 
@@ -1396,12 +1433,12 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
     if messages.is_empty() {
         let empty = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Todavía no hay mensajes",
+                "No messages yet",
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Escribí abajo para iniciar la conversación.",
+                "Type below to start the conversation.",
                 Style::default().fg(MUTED),
             )),
         ])
@@ -1422,30 +1459,37 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
     for message in messages {
         let tick_rows = usize::from(message.from_me);
 
-        if app.edition == crate::Edition::Normal {
-            if let Some(protocol) = app.sticker_protocols.get(&message.id) {
+        if app.edition == Edition::Normal {
+            if let Some(protocol) = app.media_protocol(&message.id) {
                 let size = protocol.area();
-
-                let bubble_width = (size.width as usize)
-                    .max(1)
+                let content_width = (size.width as usize)
+                    .max(16)
                     .min(max_bubble_width);
+                let caption_rows = if is_image_text(&message.text) {
+                    image_caption_rows(&message.text, content_width)
+                } else {
+                    0
+                };
+                let bubble_height = size.height.max(1) as usize
+                    + caption_rows
+                    + tick_rows;
 
-                let bubble_height = size.height.max(1) as usize + tick_rows;
-
-                heights.push((bubble_width as u16, bubble_height));
+                heights.push((content_width as u16, bubble_height));
                 total_height += bubble_height + 1;
                 continue;
             }
 
-            if let Some(image) = app.stickers.get(&message.id) {
-                let cell_cols = (image.width as usize).div_ceil(2);
-                let cell_rows = (image.height as usize).div_ceil(4);
-                let bubble_width = cell_cols.max(1).min(max_bubble_width);
-                let bubble_height = cell_rows.max(1) + tick_rows;
+            if is_sticker_text(&message.text) {
+                if let Some(image) = app.stickers.get(&message.id) {
+                    let cell_cols = (image.width as usize).div_ceil(2);
+                    let cell_rows = (image.height as usize).div_ceil(4);
+                    let bubble_width = cell_cols.max(1).min(max_bubble_width);
+                    let bubble_height = cell_rows.max(1) + tick_rows;
 
-                heights.push((bubble_width as u16, bubble_height));
-                total_height += bubble_height + 1;
-                continue;
+                    heights.push((bubble_width as u16, bubble_height));
+                    total_height += bubble_height + 1;
+                    continue;
+                }
             }
         }
 
@@ -1546,21 +1590,34 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                     .saturating_sub(message_start)
                     .min(u16::MAX as usize) as u16;
 
-                let protocol = if app.edition == crate::Edition::Normal {
-                    app.sticker_protocols.get(&message.id)
+                let protocol = if app.edition == Edition::Normal {
+                    app.media_protocol(&message.id)
                 } else {
                     None
                 };
 
-                let sticker_image = if app.edition == crate::Edition::Normal {
+                let sticker_image = if app.edition == Edition::Normal
+                    && is_sticker_text(&message.text)
+                {
                     app.stickers.get(&message.id)
                 } else {
                     None
                 };
 
                 if protocol.is_some() || sticker_image.is_some() {
+                    let caption = if is_image_text(&message.text) {
+                        image_caption(&message.text)
+                    } else {
+                        ""
+                    };
+                    let caption_rows = if caption.is_empty() {
+                        0
+                    } else {
+                        image_caption_rows(&message.text, bubble_width as usize)
+                    };
                     let image_height = bubble_height
                         .saturating_sub(usize::from(message.from_me))
+                        .saturating_sub(caption_rows)
                         as u16;
 
                     if skipped_rows == 0 {
@@ -1571,7 +1628,12 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                                 && bubble_area.height >= size.height
                             {
                                 let image_area = Rect {
-                                    x: bubble_area.x,
+                                    x: if message.from_me {
+                                        bubble_area.x
+                                            + bubble_area.width.saturating_sub(size.width)
+                                    } else {
+                                        bubble_area.x
+                                    },
                                     y: bubble_area.y,
                                     width: size.width,
                                     height: size.height,
@@ -1597,13 +1659,30 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                             frame.render_widget(paragraph, image_area);
                         }
 
+                        if !caption.is_empty() {
+                            let caption_area = Rect {
+                                x: bubble_area.x,
+                                y: bubble_area.y.saturating_add(image_height),
+                                width: bubble_area.width,
+                                height: caption_rows as u16,
+                            };
+                            let caption_paragraph = Paragraph::new(caption.to_string())
+                                .style(Style::default().fg(TEXT).bg(BACKGROUND))
+                                .wrap(Wrap { trim: false });
+
+                            frame.render_widget(caption_paragraph, caption_area);
+                        }
+
                         if message.from_me
                             && bubble_area.height > image_height
                         {
                             let (ticks, color) = message_status(message.status);
                             let tick_area = Rect {
                                 x: bubble_area.x,
-                                y: bubble_area.y.saturating_add(image_height),
+                                y: bubble_area
+                                    .y
+                                    .saturating_add(image_height)
+                                    .saturating_add(caption_rows as u16),
                                 width: bubble_area.width,
                                 height: 1,
                             };
@@ -1653,7 +1732,7 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_message_input(frame: &mut Frame, area: Rect, app: &App) {
     let content = if app.message_input.is_empty() {
-        "Escribir un mensaje...".to_string()
+        "Type a message...".to_string()
     } else {
         app.message_input.clone()
     };
@@ -1708,9 +1787,9 @@ fn render_conversation_footer(frame: &mut Frame, area: Rect, app: &App) {
     let text = if !app.send_status.is_empty() {
         format!(" {} ", app.send_status)
     } else if app.edition == crate::Edition::Lite {
-        " ↑↓ mover | PgUp/PgDn | ENTER enviar | ESC volver ".to_string()
+        " ↑↓ move | PgUp/PgDn | ENTER send | ESC back ".to_string()
     } else {
-        " ↑↓ mover | PgUp/PgDn | ENTER enviar | TAB stickers | ESC volver "
+        " ↑↓ move | PgUp/PgDn | ENTER send | TAB stickers | CTRL+O image | ESC back "
             .to_string()
     };
 
@@ -1731,13 +1810,13 @@ fn render_conversation_footer(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let text = if app.search_active {
-        " ENTER confirmar | ESC cancelar ".to_string()
+        " ENTER confirm | ESC cancel ".to_string()
     } else if !app.send_status.is_empty() {
         format!(" {} ", app.send_status)
     } else if app.active_tab == Tab::Estados {
-        " ↑↓ seleccionar | ENTER ver | / buscar contactos | Q salir ".to_string()
+        " ↑↓ select | ENTER view | / search contacts | Q quit ".to_string()
     } else {
-        " ↑↓ seleccionar | ENTER abrir | SUPR/BORRAR eliminar | / buscar | Q salir | E alias "
+        " ↑↓ select | ENTER open | DEL/BACKSPACE delete | / search | Q quit | E alias "
             .to_string()
     };
 

@@ -3,10 +3,10 @@ mod stickers;
 mod ui;
 use ratatui::layout::Rect;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -36,8 +36,13 @@ use serde_json::{json, Value};
 
 const STICKER_IMAGE_COLS: u16 = 18;
 const STICKER_IMAGE_ROWS: u16 = 9;
+const IMAGE_IMAGE_COLS: u16 = 28;
+const IMAGE_IMAGE_ROWS: u16 = 14;
 const STICKER_PREVIEW_COLS: u16 = 22;
 const STICKER_PREVIEW_ROWS: u16 = 11;
+const MAX_MEDIA_PROTOCOLS: usize = 64;
+const MAX_STICKER_FALLBACKS: usize = 64;
+const MAX_PREVIEW_CACHE: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -102,6 +107,18 @@ pub struct StickerEntry {
     pub favorite: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Sticker,
+    Image,
+}
+
+#[derive(Clone)]
+pub struct MediaFile {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+}
+
 pub struct StickerPreview {
     pub protocol: Option<Protocol>,
     pub image: Option<stickers::StickerImage>,
@@ -135,13 +152,19 @@ pub struct App {
     pub statuses: Vec<Status>,
     pub selected_status: usize,
     pub status_scroll: usize,
+    pub media: HashMap<String, MediaFile>,
     pub stickers: HashMap<String, stickers::StickerImage>,
+    media_protocols: HashMap<String, Protocol>,
+    media_protocol_order: VecDeque<String>,
+    sticker_order: VecDeque<String>,
+    requested_media: HashSet<String>,
+    failed_media: HashSet<String>,
     pub sticker_library: Vec<StickerEntry>,
     pub selected_sticker: usize,
     pub sticker_loading: bool,
     pub image_picker: Option<Picker>,
-    pub sticker_protocols: HashMap<String, Protocol>,
     sticker_preview_cache: HashMap<PathBuf, StickerPreview>,
+    sticker_preview_order: VecDeque<PathBuf>,
     pub pending_delete: Option<String>,
     contact_names: HashMap<String, String>,
     contact_numbers: HashMap<String, String>,
@@ -169,17 +192,23 @@ impl App {
             messages: HashMap::new(),
             conversation_scroll: 0,
             qr_code: String::new(),
-            connection_status: "Esperando conexión con WhatsApp...".to_string(),
+            connection_status: "Waiting for WhatsApp connection...".to_string(),
             statuses: Vec::new(),
             selected_status: 0,
             status_scroll: 0,
+            media: HashMap::new(),
             stickers: HashMap::new(),
+            media_protocols: HashMap::new(),
+            media_protocol_order: VecDeque::new(),
+            sticker_order: VecDeque::new(),
+            requested_media: HashSet::new(),
+            failed_media: HashSet::new(),
             sticker_library: Vec::new(),
             selected_sticker: 0,
             sticker_loading: false,
             image_picker: None,
-            sticker_protocols: HashMap::new(),
             sticker_preview_cache: HashMap::new(),
+            sticker_preview_order: VecDeque::new(),
             pending_delete: None,
             contact_names: HashMap::new(),
             contact_numbers: HashMap::new(),
@@ -216,11 +245,11 @@ impl App {
 
     fn save_display_names(&self) -> io::Result<()> {
         let path = Self::display_names_path()
-            .ok_or_else(|| io::Error::other("No se encontró HOME"))?;
+            .ok_or_else(|| io::Error::other("HOME was not found"))?;
 
         let parent = path
             .parent()
-            .ok_or_else(|| io::Error::other("Ruta de configuración inválida"))?;
+            .ok_or_else(|| io::Error::other("Invalid configuration path"))?;
 
         fs::create_dir_all(parent)?;
 
@@ -290,9 +319,9 @@ impl App {
         }
 
         if let Err(error) = self.save_display_names() {
-            self.send_status = format!("Error guardando alias: {error}");
+            self.send_status = format!("Error saving alias: {error}");
         } else {
-            self.send_status = "Nombre personalizado guardado".to_string();
+            self.send_status = "Custom name saved".to_string();
         }
     }
     pub fn open_chat(&mut self) {
@@ -308,6 +337,7 @@ impl App {
         self.message_input.clear();
         self.send_status.clear();
         self.conversation_scroll = 0;
+        self.requested_media.clear();
     }
 
     pub fn close_chat(&mut self) {
@@ -324,6 +354,7 @@ impl App {
         self.message_input.clear();
         self.send_status.clear();
         self.conversation_scroll = 0;
+        self.requested_media.clear();
     }
 
     pub fn scroll_conversation_up(&mut self, amount: usize) {
@@ -436,37 +467,211 @@ impl App {
         if self.edition == Edition::Lite {
             return;
         }
-        let uses_protocol = !matches!(picker.protocol_type(), ProtocolType::Halfblocks);
 
         self.image_picker = Some(picker);
+        self.media_protocols.clear();
+        self.media_protocol_order.clear();
+        self.stickers.clear();
+        self.sticker_order.clear();
+        self.failed_media.clear();
+    }
 
-        if !uses_protocol {
+    fn has_native_images(&self) -> bool {
+        self.image_picker.as_ref().is_some_and(|picker| {
+            !matches!(picker.protocol_type(), ProtocolType::Halfblocks)
+        })
+    }
+
+    fn insert_media_protocol(&mut self, id: String, protocol: Protocol) {
+        self.media_protocols.insert(id.clone(), protocol);
+        self.media_protocol_order.push_back(id);
+
+        while self.media_protocol_order.len() > MAX_MEDIA_PROTOCOLS {
+            if let Some(oldest) = self.media_protocol_order.pop_front() {
+                if !self.media_protocol_order.contains(&oldest) {
+                    self.media_protocols.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn insert_sticker_fallback(&mut self, id: String, image: stickers::StickerImage) {
+        self.stickers.insert(id.clone(), image);
+        self.sticker_order.push_back(id);
+
+        while self.sticker_order.len() > MAX_STICKER_FALLBACKS {
+            if let Some(oldest) = self.sticker_order.pop_front() {
+                if !self.sticker_order.contains(&oldest) {
+                    self.stickers.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    pub fn media_protocol(&self, id: &str) -> Option<&Protocol> {
+        self.media_protocols.get(id)
+    }
+
+    fn load_media(&mut self, id: &str) {
+        if self.edition != Edition::Normal
+            || id.is_empty()
+            || self.media_protocols.contains_key(id)
+            || self.stickers.contains_key(id)
+            || self.failed_media.contains(id)
+        {
             return;
         }
 
-        self.stickers.clear();
-        self.sticker_protocols.clear();
+        let Some(media) = self.media.get(id).cloned() else {
+            return;
+        };
 
-        let mut ids = Vec::new();
+        if self.has_native_images() {
+            if let Some(image) = stickers::load_sticker_image(&media.path) {
+                let (cols, rows) = match media.kind {
+                    MediaKind::Sticker => (STICKER_IMAGE_COLS, STICKER_IMAGE_ROWS),
+                    MediaKind::Image => (IMAGE_IMAGE_COLS, IMAGE_IMAGE_ROWS),
+                };
 
-        for messages in self.messages.values() {
-            for message in messages {
-                if message.text.starts_with("[Sticker") && !ids.contains(&message.id) {
-                    ids.push(message.id.clone());
+                if let Some(picker) = &self.image_picker {
+                    if let Ok(protocol) = picker.new_protocol(
+                        image,
+                        Rect::new(0, 0, cols, rows),
+                        Resize::Scale(Some(FilterType::Lanczos3)),
+                    ) {
+                        self.insert_media_protocol(id.to_string(), protocol);
+                        return;
+                    }
                 }
             }
         }
 
-        for status in &self.statuses {
-            if status.text.starts_with("[Sticker") && !ids.contains(&status.id) {
-                ids.push(status.id.clone());
+        if media.kind == MediaKind::Sticker {
+            if let Some(image) = stickers::decode_sticker(&media.path) {
+                self.insert_sticker_fallback(id.to_string(), image);
+                return;
             }
         }
 
-        for id in ids {
-            self.load_sticker(&id);
+        self.failed_media.insert(id.to_string());
+    }
+
+    fn estimate_message_height(&self, message: &Message, columns: u16) -> usize {
+        let tick_rows = usize::from(message.from_me);
+
+        if self.edition == Edition::Normal {
+            if let Some(protocol) = self.media_protocols.get(&message.id) {
+                let size = protocol.area();
+                let caption_rows = if is_image_text(&message.text) {
+                    image_caption_rows(&message.text, size.width.max(16) as usize)
+                } else {
+                    0
+                };
+
+                return size.height as usize + caption_rows + tick_rows;
+            }
+
+            if is_sticker_text(&message.text) {
+                if let Some(image) = self.stickers.get(&message.id) {
+                    return (image.height as usize).div_ceil(4).max(1) + tick_rows;
+                }
+
+                return STICKER_IMAGE_ROWS as usize + tick_rows;
+            }
+
+            if is_image_text(&message.text) {
+                return IMAGE_IMAGE_ROWS as usize
+                    + image_caption_rows(&message.text, columns as usize)
+                    + tick_rows;
+            }
         }
 
+        let max_width = ((columns as usize).saturating_sub(8) * 90 / 100)
+            .max(12)
+            .min(columns.saturating_sub(4).max(1) as usize);
+        let content_width = max_width.saturating_sub(4).max(1);
+
+        message
+            .text
+            .split('\n')
+            .map(|line| line.chars().count().max(1).div_ceil(content_width))
+            .sum::<usize>()
+            .max(1)
+            + 2
+    }
+
+    pub fn prepare_visible_media(&mut self) -> Vec<(String, String)> {
+        if self.edition != Edition::Normal {
+            return Vec::new();
+        }
+
+        let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let mut targets: Vec<(String, String)> = Vec::new();
+
+        match self.screen {
+            Screen::Conversation => {
+                let Some(chat_id) = self.selected_chat().map(|chat| chat.id.clone()) else {
+                    return Vec::new();
+                };
+                let messages = self.selected_messages();
+                let viewport = rows.saturating_sub(8).max(5) as usize;
+                let mut heights = Vec::with_capacity(messages.len());
+                let mut total = 0usize;
+
+                for message in messages {
+                    let height = self.estimate_message_height(message, columns);
+                    heights.push(height);
+                    total += height + 1;
+                }
+
+                let max_scroll = total.saturating_sub(viewport);
+                let scroll = max_scroll.saturating_sub(
+                    self.conversation_scroll.min(max_scroll),
+                );
+                let visible_start = scroll;
+                let visible_end = scroll + viewport;
+                let mut position = 0usize;
+
+                for (index, message) in messages.iter().enumerate() {
+                    let start = position;
+                    let end = position + heights[index];
+
+                    if end > visible_start
+                        && start < visible_end
+                        && is_media_text(&message.text)
+                    {
+                        targets.push((message.id.clone(), chat_id.clone()));
+                    }
+
+                    position += heights[index] + 1;
+                }
+            }
+
+            Screen::Status => {
+                if let Some(status) = self.selected_status() {
+                    if is_media_text(&status.text) {
+                        targets.push((status.id.clone(), "status@broadcast".to_string()));
+                    }
+                }
+            }
+
+            _ => {}
+        }
+
+        let mut requests = Vec::new();
+
+        for (id, chat_id) in targets {
+            if self.media.contains_key(&id) {
+                self.load_media(&id);
+            } else if !self.requested_media.contains(&id)
+                && !self.failed_media.contains(&id)
+            {
+                self.requested_media.insert(id.clone());
+                requests.push((id, chat_id));
+            }
+        }
+
+        requests
     }
 
     pub fn open_sticker_picker(&mut self) {
@@ -538,11 +743,16 @@ impl App {
         };
 
         if self.sticker_preview_cache.contains_key(&path) {
-            return;
-        }
+            if let Some(position) = self
+                .sticker_preview_order
+                .iter()
+                .position(|item| item == &path)
+            {
+                self.sticker_preview_order.remove(position);
+            }
 
-        if self.sticker_preview_cache.len() >= 160 {
-            self.sticker_preview_cache.clear();
+            self.sticker_preview_order.push_back(path);
+            return;
         }
 
         let mut preview = StickerPreview {
@@ -568,7 +778,16 @@ impl App {
             preview.image = stickers::decode_sticker_sized(&path, 60, 60);
         }
 
+        self.sticker_preview_order.push_back(path.clone());
         self.sticker_preview_cache.insert(path, preview);
+
+        while self.sticker_preview_order.len() > MAX_PREVIEW_CACHE {
+            if let Some(oldest) = self.sticker_preview_order.pop_front() {
+                if !self.sticker_preview_order.contains(&oldest) {
+                    self.sticker_preview_cache.remove(&oldest);
+                }
+            }
+        }
     }
 
     pub fn selected_chat(&self) -> Option<&Chat> {
@@ -712,8 +931,24 @@ impl App {
 
             "media.ready" => {
                 if self.edition == Edition::Normal {
-                    if let Some(id) = data.get("id").and_then(Value::as_str) {
-                        self.load_sticker(id);
+                    let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                    let file = data.get("file").and_then(Value::as_str).unwrap_or("");
+
+                    if !id.is_empty() && !file.is_empty() {
+                        let kind = match data.get("kind").and_then(Value::as_str) {
+                            Some("image") => MediaKind::Image,
+                            _ => MediaKind::Sticker,
+                        };
+                        let path = PathBuf::from("bridge/data/media").join(file);
+
+                        if path.is_file() {
+                            self.media.insert(
+                                id.to_string(),
+                                MediaFile { path, kind },
+                            );
+                            self.requested_media.remove(id);
+                            self.failed_media.remove(id);
+                        }
                     }
                 }
             }
@@ -779,12 +1014,12 @@ impl App {
                         self.remove_chat(chat_id);
                     }
 
-                    self.send_status = "Chat eliminado".to_string();
+                    self.send_status = "Chat deleted".to_string();
                 } else {
                     let error = data
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("No se pudo eliminar el chat");
+                        .unwrap_or("Could not delete the chat");
 
                     self.send_status = format!("Error: {error}");
                 }
@@ -796,12 +1031,12 @@ impl App {
                         self.ingest_messages(&json!([message]));
                     }
 
-                    self.send_status = "Mensaje enviado".to_string();
+                    self.send_status = "Message sent".to_string();
                 } else {
                     let error = data
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("No se pudo enviar el mensaje");
+                        .unwrap_or("Could not send the message");
 
                     self.send_status = format!("Error: {error}");
                 }
@@ -811,7 +1046,7 @@ impl App {
                 if let Some(code) = data.get("code").and_then(Value::as_str) {
                     self.qr_code = code.to_string();
                     self.connection_status =
-                        "Escaneá el código QR desde WhatsApp".to_string();
+                        "Scan the QR code from WhatsApp".to_string();
                     self.screen = Screen::Linking;
                 }
             }
@@ -825,13 +1060,14 @@ impl App {
                 match status {
                     "connected" => {
                         self.qr_code.clear();
-                        self.connection_status = "WhatsApp conectado".to_string();
+                        self.connection_status = "WhatsApp connected".to_string();
                         self.screen = Screen::Home;
+                        self.requested_media.clear();
                     }
 
                     "disconnected" => {
                         self.connection_status =
-                            "Conexión perdida. Esperando reconexión...".to_string();
+                            "Connection lost. Waiting to reconnect...".to_string();
                     }
 
                     _ => {}
@@ -997,12 +1233,6 @@ impl App {
                 status,
             };
 
-            if self.edition == Edition::Normal
-                && message.text.starts_with("[Sticker")
-            {
-                self.load_sticker(&message.id);
-            }
-
             let chat_messages = self.messages.entry(chat_id).or_default();
 
             if !message.id.is_empty() {
@@ -1029,38 +1259,6 @@ impl App {
         }
     }
 
-    fn load_sticker(&mut self, id: &str) {
-        if self.edition == Edition::Lite {
-            return;
-        }
-        if id.is_empty()
-            || self.stickers.contains_key(id)
-            || self.sticker_protocols.contains_key(id)
-        {
-            return;
-        }
-
-        let path = stickers::media_path(id);
-
-        if let Some(picker) = &self.image_picker {
-            if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) {
-                if let Some(image) = stickers::load_sticker_image(&path) {
-                    if let Ok(protocol) = picker.new_protocol(
-                        image,
-                        Rect::new(0,0,STICKER_IMAGE_COLS, STICKER_IMAGE_ROWS),
-                        Resize::Scale(Some(FilterType::Lanczos3)),
-                    ) {
-                        self.sticker_protocols.insert(id.to_string(), protocol);
-                        return;
-                    }
-                }
-            }
-        }
-
-        if let Some(image) = stickers::decode_sticker(&path) {
-            self.stickers.insert(id.to_string(), image);
-        }
-    }
 
     fn resolve_name(
         &self,
@@ -1314,6 +1512,10 @@ impl App {
 
     }
     fn ingest_status(&mut self, key: &Value, value: &Value) {
+        if self.edition == Edition::Lite {
+            return;
+        }
+
         let Some(message) = value.get("message") else {
             return;
         };
@@ -1345,7 +1547,7 @@ impl App {
         }
 
         let sender_name = if sender_id == "me" {
-            "Yo".to_string()
+            "You".to_string()
         } else {
             self.resolve_name(&sender_id, None, None)
         };
@@ -1354,10 +1556,6 @@ impl App {
             .get("messageTimestamp")
             .and_then(parse_integer)
             .unwrap_or(0);
-
-        if text.starts_with("[Sticker") {
-            self.load_sticker(&id);
-        }
 
         if !id.is_empty() {
             if let Some(existing) = self.statuses.iter_mut().find(|status| {
@@ -1473,7 +1671,7 @@ fn extract_message_text(message: &Value) -> Option<String> {
 
         return Some(
             if animated {
-                "[Sticker animado]"
+                "[Sticker animated]"
             } else {
                 "[Sticker]"
             }
@@ -1482,7 +1680,7 @@ fn extract_message_text(message: &Value) -> Option<String> {
     }
 
     if let Some(content) = message.get("imageMessage") {
-        return Some(with_caption("[Imagen]", content));
+        return Some(with_caption("[Image]", content));
     }
 
     if let Some(content) = message.get("videoMessage") {
@@ -1494,10 +1692,44 @@ fn extract_message_text(message: &Value) -> Option<String> {
     }
 
     if let Some(content) = message.get("documentMessage") {
-        return Some(with_caption("[Documento]", content));
+        return Some(with_caption("[Document]", content));
     }
 
     None
+}
+
+pub fn is_sticker_text(text: &str) -> bool {
+    text.starts_with("[Sticker")
+}
+
+pub fn is_image_text(text: &str) -> bool {
+    text.starts_with("[Image")
+}
+
+pub fn is_media_text(text: &str) -> bool {
+    is_sticker_text(text) || is_image_text(text)
+}
+
+pub fn image_caption(text: &str) -> &str {
+    text.strip_prefix("[Image]")
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn image_caption_rows(text: &str, width: usize) -> usize {
+    let caption = image_caption(text);
+
+    if caption.is_empty() {
+        return 0;
+    }
+
+    let width = width.max(1);
+
+    caption
+        .split('\n')
+        .map(|line| line.chars().count().max(1).div_ceil(width))
+        .sum::<usize>()
+        .max(1)
 }
 
 fn is_channel_jid(value: &str) -> bool {
@@ -1573,10 +1805,10 @@ fn jid_label(id: &str) -> String {
     }
 
     if id.ends_with("@g.us") {
-        return "Grupo".to_string();
+        return "Group".to_string();
     }
 
-    "Contacto".to_string()
+    "Contact".to_string()
 }
 
 fn load_snapshot(app: &mut App) -> io::Result<()> {
@@ -1590,7 +1822,7 @@ fn load_snapshot(app: &mut App) -> io::Result<()> {
         .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Snapshot JSON inválido: {error}"),
+                format!("Invalid snapshot JSON: {error}"),
             )
         })?;
 
@@ -1630,11 +1862,11 @@ fn start_bridge(edition: Edition) -> io::Result<(Child, Receiver<Value>, ChildSt
         .spawn()?;
 
     let stdout = child.stdout.take().ok_or_else(|| {
-        io::Error::other("No se pudo capturar stdout del bridge")
+        io::Error::other("Could not capture bridge stdout")
     })?;
 
     let stdin = child.stdin.take().ok_or_else(|| {
-        io::Error::other("No se pudo abrir stdin del bridge")
+        io::Error::other("Could not open bridge stdin")
     })?;
 
     let (tx, rx) = mpsc::channel();
@@ -1734,6 +1966,161 @@ fn send_sticker(
     Ok(())
 }
 
+fn send_image(
+    stdin: &mut ChildStdin,
+    chat_id: &str,
+    data: &str,
+    mimetype: &str,
+    caption: Option<&str>,
+) -> io::Result<()> {
+    let command = json!({
+        "type": "sendImage",
+        "data": {
+            "chatId": chat_id,
+            "data": data,
+            "mimetype": mimetype,
+            "caption": caption.unwrap_or(""),
+        }
+    });
+
+    serde_json::to_writer(&mut *stdin, &command)
+        .map_err(io::Error::other)?;
+
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+
+    Ok(())
+}
+
+fn request_media(
+    stdin: &mut ChildStdin,
+    items: &[(String, String)],
+) -> io::Result<()> {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(id, chat_id)| {
+            json!({
+                "id": id,
+                "chatId": chat_id,
+            })
+        })
+        .collect();
+
+    let command = json!({
+        "type": "media.request",
+        "data": {
+            "items": items,
+        }
+    });
+
+    serde_json::to_writer(&mut *stdin, &command)
+        .map_err(io::Error::other)?;
+
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+
+    Ok(())
+}
+
+fn pick_image_path() -> Result<Option<PathBuf>, String> {
+    if std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        return Err("No graphical display is available for the file chooser.".to_string());
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let attempts = [
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_string(),
+                "--title=Select an image".to_string(),
+                "--file-filter=Images | *.png *.jpg *.jpeg *.webp".to_string(),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getopenfilename".to_string(),
+                home,
+                "Images (*.png *.jpg *.jpeg *.webp)".to_string(),
+                "--title".to_string(),
+                "Select an image".to_string(),
+            ],
+        ),
+        (
+            "yad",
+            vec![
+                "--file".to_string(),
+                "--title=Select an image".to_string(),
+                "--file-filter=Images | *.png *.jpg *.jpeg *.webp".to_string(),
+            ],
+        ),
+    ];
+
+    for (program, args) in attempts {
+        let output = match Command::new(program).args(&args).output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Could not open file chooser: {error}")),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+        if output.status.success() {
+            if stdout.is_empty() {
+                return Ok(None);
+            }
+
+            return Ok(Some(PathBuf::from(stdout)));
+        }
+
+        if output.status.code() == Some(1) && stderr.is_empty() {
+            return Ok(None);
+        }
+
+        return Err(format!(
+            "File chooser failed: {}",
+            if stderr.is_empty() {
+                format!("exit {}", output.status)
+            } else {
+                stderr
+            }
+        ));
+    }
+
+    Err("No graphical file chooser found. Install zenity or kdialog.".to_string())
+}
+
+fn send_image_file(
+    app: &mut App,
+    stdin: &mut ChildStdin,
+    chat_id: &str,
+    path: &Path,
+    caption: Option<&str>,
+) {
+    let (bytes, mimetype) = match stickers::prepare_image(path) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            app.send_status = format!("Error: {error}");
+            return;
+        }
+    };
+
+    let encoded = STANDARD.encode(bytes);
+
+    match send_image(stdin, chat_id, &encoded, mimetype, caption) {
+        Ok(()) => {
+            app.send_status = "Sending image...".to_string();
+        }
+        Err(error) => {
+            app.send_status = format!("Error writing to bridge: {error}");
+        }
+    }
+}
+
 
 
 fn select_edition() -> io::Result<Option<Edition>> {
@@ -1748,7 +2135,7 @@ fn select_edition() -> io::Result<Option<Edition>> {
 
             write!(stdout, "WspTerm\r\n")?;
             write!(stdout, "--------------------\r\n")?;
-            write!(stdout, "Seleccioná una edición:\r\n\r\n")?;
+            write!(stdout, "Choose a mode:\r\n\r\n")?;
 
             if selected == 0 {
                 write!(stdout, "  > WspTerm Normal\r\n")?;
@@ -1756,7 +2143,7 @@ fn select_edition() -> io::Result<Option<Edition>> {
                 write!(stdout, "    WspTerm Normal\r\n")?;
             }
 
-            write!(stdout, "    Stickers y multimedia\r\n\r\n")?;
+            write!(stdout, "    Full multimedia: images, stickers and statuses\r\n\r\n")?;
 
             if selected == 1 {
                 write!(stdout, "  > WspTerm Lite\r\n")?;
@@ -1764,13 +2151,13 @@ fn select_edition() -> io::Result<Option<Edition>> {
                 write!(stdout, "    WspTerm Lite\r\n")?;
             }
 
-            write!(stdout, "    Solo mensajes\r\n")?;
-            write!(stdout, "    Sin descargas ni multimedia\r\n\r\n")?;
+            write!(stdout, "    Messages only\r\n")?;
+            write!(stdout, "    No media downloads or stickers\r\n\r\n")?;
 
             write!(stdout, "--------------------\r\n")?;
-            write!(stdout, "  ↑ / ↓  Moverse\r\n")?;
-            write!(stdout, "  ENTER  Seleccionar\r\n")?;
-            write!(stdout, "  Q/ESC  Salir\r\n")?;
+            write!(stdout, "  ↑ / ↓  Move\r\n")?;
+            write!(stdout, "  ENTER  Select\r\n")?;
+            write!(stdout, "  Q/ESC  Quit\r\n")?;
 
             stdout.flush()?;
 
@@ -1818,9 +2205,26 @@ fn select_edition() -> io::Result<Option<Edition>> {
     result
 }
 
+fn edition_from_args() -> Option<Edition> {
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--lite" | "-l" => return Some(Edition::Lite),
+            "--normal" | "-n" => return Some(Edition::Normal),
+            _ => {}
+        }
+    }
+
+    None
+}
+
 fn main() -> io::Result<()> {
-    let Some(edition) = select_edition()? else {
-        return Ok(());
+    let edition = if let Some(edition) = edition_from_args() {
+        edition
+    } else {
+        let Some(edition) = select_edition()? else {
+            return Ok(());
+        };
+        edition
     };
 
     let mut app = App::new(edition);
@@ -1857,12 +2261,26 @@ fn main() -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut dirty = true;
+    let mut media_dirty = true;
     let mut last_draw = Instant::now();
 
     while app.running {
         while let Ok(bridge_event) = bridge_rx.try_recv() {
             app.handle_bridge_event(bridge_event);
             dirty = true;
+            media_dirty = true;
+        }
+
+        if media_dirty {
+            let requests = app.prepare_visible_media();
+
+            if !requests.is_empty() {
+                if let Err(error) = request_media(&mut bridge_stdin, &requests) {
+                    app.send_status = format!("Error requesting media: {error}");
+                }
+            }
+
+            media_dirty = false;
         }
 
         if dirty || last_draw.elapsed() >= Duration::from_secs(30) {
@@ -1876,14 +2294,20 @@ fn main() -> io::Result<()> {
             dirty = true;
 
             match event {
+                Event::Resize(_, _) => {
+                    media_dirty = true;
+                }
+
                 Event::Mouse(mouse) if app.screen == Screen::Conversation => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             app.scroll_conversation_up(3);
+                            media_dirty = true;
                         }
 
                         MouseEventKind::ScrollDown => {
                             app.scroll_conversation_down(3);
+                            media_dirty = true;
                         }
 
                         _ => {}
@@ -1939,13 +2363,13 @@ fn main() -> io::Result<()> {
                                     match delete_chat(&mut bridge_stdin, &chat_id) {
                                         Ok(()) => {
                                             app.send_status =
-                                                "Eliminando chat...".to_string();
+                                                "Deleting chat...".to_string();
                                         }
 
                                         Err(error) => {
                                             app.pending_delete = Some(chat_id);
                                             app.send_status = format!(
-                                                "Error escribiendo al bridge: {error}"
+                                                "Error writing to bridge: {error}"
                                             );
                                         }
                                     }
@@ -2025,7 +2449,7 @@ fn main() -> io::Result<()> {
                                 else {
                                     app.close_sticker_picker();
                                     app.send_status =
-                                        "No hay un chat seleccionado".to_string();
+                                        "No chat selected".to_string();
                                     continue;
                                 };
 
@@ -2044,12 +2468,12 @@ fn main() -> io::Result<()> {
                                     Ok(()) => {
                                         app.close_sticker_picker();
                                         app.message_input.clear();
-                                        app.send_status = "Enviando sticker...".to_string();
+                                        app.send_status = "Sending sticker...".to_string();
                                     }
                                     Err(error) => {
                                         app.close_sticker_picker();
                                         app.send_status =
-                                            format!("Error escribiendo al bridge: {error}");
+                                            format!("Error writing to bridge: {error}");
                                     }
                                 }
                             }
@@ -2061,6 +2485,8 @@ fn main() -> io::Result<()> {
                     }
 
                     if app.screen == Screen::Status {
+                        media_dirty = true;
+
                         match key.code {
                             KeyCode::Esc => {
                                 app.close_status();
@@ -2116,36 +2542,80 @@ fn main() -> io::Result<()> {
                         match key.code {
                             KeyCode::Esc => {
                                 app.close_chat();
+                                media_dirty = true;
                             }
 
                             KeyCode::Up => {
                                 app.scroll_conversation_up(1);
+                                media_dirty = true;
                             }
 
                             KeyCode::Down => {
                                 app.scroll_conversation_down(1);
+                                media_dirty = true;
                             }
 
                             KeyCode::PageUp => {
                                 app.scroll_conversation_up(8);
+                                media_dirty = true;
                             }
 
                             KeyCode::PageDown => {
                                 app.scroll_conversation_down(8);
+                                media_dirty = true;
                             }
 
                             KeyCode::Home => {
                                 app.scroll_conversation_top();
+                                media_dirty = true;
                             }
 
                             KeyCode::End => {
                                 app.scroll_conversation_bottom();
+                                media_dirty = true;
+                            }
+
+                            KeyCode::Char('o')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                if app.edition == Edition::Lite {
+                                    app.send_status =
+                                        "Images are not available in WspTerm Lite".to_string();
+                                    continue;
+                                }
+
+                                let Some(chat_id) = app.selected_chat()
+                                    .map(|chat| chat.id.clone())
+                                else {
+                                    app.send_status =
+                                        "No chat selected".to_string();
+                                    continue;
+                                };
+
+                                match pick_image_path() {
+                                    Ok(Some(path)) => {
+                                        send_image_file(
+                                            &mut app,
+                                            &mut bridge_stdin,
+                                            &chat_id,
+                                            &path,
+                                            None,
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        app.send_status = format!("Error: {error}");
+                                    }
+                                }
+
+                                dirty = true;
+                                media_dirty = true;
                             }
 
                             KeyCode::Tab => {
                                 if app.edition == Edition::Lite {
                                     app.send_status =
-                                        "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                        "Stickers are not available in WspTerm Lite".to_string();
                                     continue;
                                 }
 
@@ -2153,7 +2623,7 @@ fn main() -> io::Result<()> {
                                     Ok(()) => app.open_sticker_picker(),
                                     Err(error) => {
                                         app.send_status =
-                                            format!("Error pidiendo stickers: {error}");
+                                            format!("Error requesting stickers: {error}");
                                     }
                                 }
                             }
@@ -2172,7 +2642,7 @@ fn main() -> io::Result<()> {
                                     if text == "/sticker" || text == "/stickers" {
                                         if app.edition == Edition::Lite {
                                             app.send_status =
-                                                "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                                "Stickers are not available in WspTerm Lite".to_string();
                                             continue;
                                         }
 
@@ -2183,10 +2653,60 @@ fn main() -> io::Result<()> {
                                             Ok(()) => app.open_sticker_picker(),
                                             Err(error) => {
                                                 app.send_status =
-                                                    format!("Error pidiendo stickers: {error}");
+                                                    format!("Error requesting stickers: {error}");
                                             }
                                         }
 
+                                        continue;
+                                    }
+
+                                    let is_image_command = text == "/image"
+                                        || text == "/img"
+                                        || text.starts_with("/image ")
+                                        || text.starts_with("/img ");
+
+                                    if is_image_command {
+                                        if app.edition == Edition::Lite {
+                                            app.send_status =
+                                                "Images are not available in WspTerm Lite".to_string();
+                                            continue;
+                                        }
+
+                                        let Some(chat_id) = app.selected_chat()
+                                            .map(|chat| chat.id.clone())
+                                        else {
+                                            app.send_status =
+                                                "No chat selected".to_string();
+                                            continue;
+                                        };
+
+                                        let caption = text
+                                            .split_once(' ')
+                                            .map(|(_, rest)| rest.trim())
+                                            .filter(|caption| !caption.is_empty());
+
+                                        app.message_input.clear();
+                                        app.send_status.clear();
+
+                                        match pick_image_path() {
+                                            Ok(Some(path)) => {
+                                                send_image_file(
+                                                    &mut app,
+                                                    &mut bridge_stdin,
+                                                    &chat_id,
+                                                    &path,
+                                                    caption,
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(error) => {
+                                                app.send_status =
+                                                    format!("Error: {error}");
+                                            }
+                                        }
+
+                                        dirty = true;
+                                        media_dirty = true;
                                         continue;
                                     }
 
@@ -2194,14 +2714,14 @@ fn main() -> io::Result<()> {
                                         .map(|chat| chat.id.clone())
                                     else {
                                         app.send_status =
-                                            "No hay un chat seleccionado".to_string();
+                                            "No chat selected".to_string();
                                         continue;
                                     };
 
                                     if let Some(path) = text.strip_prefix("/sticker ") {
                                         if app.edition == Edition::Lite {
                                             app.send_status =
-                                                "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                                "Stickers are not available in WspTerm Lite".to_string();
                                             continue;
                                         }
 
@@ -2209,7 +2729,7 @@ fn main() -> io::Result<()> {
 
                                         if path.is_empty() {
                                             app.send_status =
-                                                "Uso: /sticker <ruta>".to_string();
+                                                "Usage: /sticker <path>".to_string();
                                             continue;
                                         }
 
@@ -2233,11 +2753,11 @@ fn main() -> io::Result<()> {
                                             Ok(()) => {
                                                 app.message_input.clear();
                                                 app.send_status =
-                                                    "Enviando sticker...".to_string();
+                                                    "Sending sticker...".to_string();
                                             }
                                             Err(error) => {
                                                 app.send_status = format!(
-                                                    "Error escribiendo al bridge: {error}"
+                                                    "Error writing to bridge: {error}"
                                                 );
                                             }
                                         }
@@ -2252,11 +2772,11 @@ fn main() -> io::Result<()> {
                                     ) {
                                         Ok(()) => {
                                             app.message_input.clear();
-                                            app.send_status = "Enviando...".to_string();
+                                            app.send_status = "Sending...".to_string();
                                         }
                                         Err(error) => {
                                             app.send_status = format!(
-                                                "Error escribiendo al bridge: {error}"
+                                                "Error writing to bridge: {error}"
                                             );
                                         }
                                     }
@@ -2307,6 +2827,7 @@ fn main() -> io::Result<()> {
                         KeyCode::Down | KeyCode::Char('j') => {
                             if app.active_tab == Tab::Estados {
                                 app.move_status_selection(true);
+                                media_dirty = true;
                             } else {
                                 app.move_selection(true);
                             }
@@ -2315,6 +2836,7 @@ fn main() -> io::Result<()> {
                         KeyCode::Up | KeyCode::Char('k') => {
                             if app.active_tab == Tab::Estados {
                                 app.move_status_selection(false);
+                                media_dirty = true;
                             } else {
                                 app.move_selection(false);
                             }
@@ -2327,17 +2849,29 @@ fn main() -> io::Result<()> {
                         }
 
                         KeyCode::Enter => match app.active_tab {
-                            Tab::Chats => app.open_chat(),
-                            Tab::Estados => app.open_status(),
+                            Tab::Chats => {
+                                app.open_chat();
+                                media_dirty = true;
+                            }
+                            Tab::Estados => {
+                                if app.edition == Edition::Normal {
+                                    app.open_status();
+                                    media_dirty = true;
+                                }
+                            }
                             Tab::Llamadas => {}
                         },
 
                         KeyCode::Right => {
-                            app.active_tab = app.active_tab.next();
+                            if app.edition == Edition::Normal {
+                                app.active_tab = app.active_tab.next();
+                            }
                         }
 
                         KeyCode::Left => {
-                            app.active_tab = app.active_tab.previous();
+                            if app.edition == Edition::Normal {
+                                app.active_tab = app.active_tab.previous();
+                            }
                         }
 
                         _ => {}

@@ -14,6 +14,7 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 
 import qrcode from "qrcode-terminal";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
@@ -38,15 +39,20 @@ const silentLogger = {
 
 const downloadingMedia = new Set();
 const announcedMedia = new Set();
+const mediaQueue = [];
+const queuedMedia = new Set();
+let activeMediaDownloads = 0;
 
 const chats = new Map();
 const contacts = new Map();
 const messages = new Map();
+const messageIndex = new Map();
 const favoriteStickers = new Map();
 const recentStickers = new Map();
 const pendingHistoryStickers = [];
 
 let favoritesRefreshing = false;
+let favoritesRefreshedAt = 0;
 let recentStickersRequestedAt = 0;
 let stickersListTimer = null;
 
@@ -72,7 +78,7 @@ function emit(type, data) {
 
         process.stdout.write(`${output}\n`);
     } catch (error) {
-        log(`Error emitiendo evento ${type}: ${error.message}`);
+        log(`Error emitting event ${type}: ${error.message}`);
     }
 }
 
@@ -112,15 +118,20 @@ function mergeMessages(items) {
         if (!id) continue;
 
         const previous = messages.get(id) ?? {};
-
-        messages.set(id, {
+        const merged = {
             ...previous,
             ...message,
             key: {
                 ...previous.key,
                 ...message.key,
             },
-        });
+        };
+
+        messages.set(id, merged);
+
+        if (merged.key?.id) {
+            messageIndex.set(merged.key.id, merged);
+        }
     }
 }
 
@@ -158,7 +169,7 @@ function isStickerMessage(message) {
     return Boolean(unwrapMessage(message?.message)?.stickerMessage);
 }
 
-function emitMediaReady(message, id) {
+function emitMediaReady(message, id, kind, file) {
     if (IS_LITE) return;
 
     if (!message?.key?.id || announcedMedia.has(id)) {
@@ -170,7 +181,8 @@ function emitMediaReady(message, id) {
     emit("media.ready", {
         id: message.key.id,
         chatId: message.key.remoteJid ?? "",
-        file: `${id}.webp`,
+        file,
+        kind,
     });
 }
 
@@ -209,7 +221,7 @@ async function loadStickerFavorites() {
         }
     } catch (error) {
         if (error.code !== "ENOENT") {
-            log(`No se pudieron cargar favoritos: ${error.message}`);
+            log(`Could not load favorites: ${error.message}`);
         }
     }
 }
@@ -238,13 +250,15 @@ function saveStickerFavorites() {
             await fs.rename(temporaryFile, STICKER_FAVORITES_FILE);
         })
         .catch(error => {
-            log(`Error guardando favoritos: ${error.message}`);
+            log(`Error saving favorites: ${error.message}`);
         });
 
     return saveQueue;
 }
 
 async function emitStickersList() {
+    if (IS_LITE) return;
+
     const entries = [];
     const seenPaths = new Set();
     const seenHashes = new Set();
@@ -254,7 +268,7 @@ async function emitStickersList() {
             continue;
         }
 
-        if (!(await fileExists(path.join(MEDIA_DIR, favorite.file)))) {
+        if (!fsSync.existsSync(path.join(MEDIA_DIR, favorite.file))) {
             continue;
         }
 
@@ -273,7 +287,7 @@ async function emitStickersList() {
             continue;
         }
 
-        if (!(await fileExists(path.join(MEDIA_DIR, recent.file)))) {
+        if (!fsSync.existsSync(path.join(MEDIA_DIR, recent.file))) {
             continue;
         }
 
@@ -307,7 +321,7 @@ async function emitStickersList() {
             continue;
         }
 
-        if (!(await fileExists(path.join(MEDIA_DIR, file)))) {
+        if (!fsSync.existsSync(path.join(MEDIA_DIR, file))) {
             continue;
         }
 
@@ -355,36 +369,73 @@ async function emitStickersList() {
 }
 
 function scheduleStickersList() {
-    if (stickersListTimer) {
+    if (IS_LITE || stickersListTimer) {
         return;
     }
 
     stickersListTimer = setTimeout(() => {
         stickersListTimer = null;
         emitStickersList().catch(error => {
-            log(`Error listando stickers: ${error.message}`);
+            log(`Error listing stickers: ${error.message}`);
         });
     }, 100);
 }
 
-function normalizeStickerMedia(sticker) {
-    if (!sticker || typeof sticker !== "object") {
-        return sticker;
+function normalizeMediaContent(content) {
+    if (!content || typeof content !== "object") {
+        return content;
     }
 
-    if (!sticker.url && sticker.directPath) {
+    if (!content.url && content.directPath) {
         return {
-            ...sticker,
-            url: getUrlFromDirectPath(sticker.directPath),
+            ...content,
+            url: getUrlFromDirectPath(content.directPath),
         };
     }
 
-    return sticker;
+    return content;
 }
 
-async function downloadStickerContent(sock, sticker, id, target) {
-    if (IS_LITE) return;
-    if (await fileExists(target)) {
+function imageExtension(mimetype) {
+    switch (String(mimetype ?? "").toLowerCase()) {
+        case "image/png":
+            return "png";
+        case "image/webp":
+            return "webp";
+        case "image/gif":
+            return "gif";
+        default:
+            return "jpg";
+    }
+}
+
+function mediaInfo(message) {
+    const content = unwrapMessage(message?.message);
+
+    if (content?.stickerMessage) {
+        return {
+            kind: "sticker",
+            field: "stickerMessage",
+            content: normalizeMediaContent(content.stickerMessage),
+            file: null,
+        };
+    }
+
+    if (content?.imageMessage) {
+        return {
+            kind: "image",
+            field: "imageMessage",
+            content: normalizeMediaContent(content.imageMessage),
+            extension: imageExtension(content.imageMessage.mimetype),
+        };
+    }
+
+    return null;
+}
+
+async function downloadMediaContent(sock, kind, field, content, id, target) {
+    if (IS_LITE || !sock) return false;
+    if (fsSync.existsSync(target)) {
         return true;
     }
 
@@ -396,7 +447,7 @@ async function downloadStickerContent(sock, sticker, id, target) {
                 remoteJid: "status@broadcast",
             },
             message: {
-                stickerMessage: normalizeStickerMedia(sticker),
+                [field]: content,
             },
         };
 
@@ -414,8 +465,95 @@ async function downloadStickerContent(sock, sticker, id, target) {
         await fs.writeFile(target, buffer);
         return true;
     } catch (error) {
-        log(`No se pudo descargar sticker ${id}: ${error.message}`);
+        log(`Could not download ${kind} ${id}: ${error.message}`);
         return false;
+    }
+}
+
+async function downloadStickerContent(sock, sticker, id, target) {
+    return downloadMediaContent(
+        sock,
+        "sticker",
+        "stickerMessage",
+        normalizeMediaContent(sticker),
+        id,
+        target
+    );
+}
+
+function enqueueMedia(sock, message) {
+    if (IS_LITE || !sock || !message?.key?.id) return;
+
+    const info = mediaInfo(message);
+
+    if (!info) return;
+
+    const id = mediaIdFromKey(message.key);
+
+    if (!id) return;
+
+    const extension = info.kind === "sticker" ? "webp" : info.extension;
+    const file = `${id}.${extension}`;
+    const target = path.join(MEDIA_DIR, file);
+
+    if (fsSync.existsSync(target)) {
+        emitMediaReady(message, id, info.kind, file);
+        return;
+    }
+
+    if (downloadingMedia.has(id) || queuedMedia.has(id)) {
+        return;
+    }
+
+    queuedMedia.add(id);
+    mediaQueue.push({
+        sock,
+        message,
+        id,
+        kind: info.kind,
+        field: info.field,
+        content: info.content,
+        file,
+        target,
+    });
+    drainMediaQueue();
+}
+
+function drainMediaQueue() {
+    while (activeMediaDownloads < 2 && mediaQueue.length) {
+        const job = mediaQueue.shift();
+        queuedMedia.delete(job.id);
+        downloadingMedia.add(job.id);
+        activeMediaDownloads++;
+
+        (async () => {
+            try {
+                const saved = await downloadMediaContent(
+                    job.sock,
+                    job.kind,
+                    job.field,
+                    job.content,
+                    job.id,
+                    job.target
+                );
+
+                if (saved) {
+                    emitMediaReady(job.message, job.id, job.kind, job.file);
+
+                    if (job.kind === "sticker") {
+                        scheduleStickersList();
+                    }
+
+                    log(`${job.kind === "sticker" ? "Sticker" : "Image"} saved: ${job.id}`);
+                }
+            } catch (error) {
+                log(`Media download error ${job.id}: ${error.message}`);
+            } finally {
+                downloadingMedia.delete(job.id);
+                activeMediaDownloads--;
+                drainMediaQueue();
+            }
+        })();
     }
 }
 
@@ -434,7 +572,7 @@ function extractPdoStickerMessages(message) {
 }
 
 async function processStickerMetadata(sock, stickers, source) {
-    if (!sock || !Array.isArray(stickers) || !stickers.length) {
+    if (IS_LITE || !sock || !Array.isArray(stickers) || !stickers.length) {
         return;
     }
 
@@ -462,8 +600,8 @@ async function processStickerMetadata(sock, stickers, source) {
             file,
             id,
             name: source === "favorite"
-                ? `Favorito ${hash.slice(0, 6)}`
-                : `Reciente ${hash.slice(0, 6)}`,
+                ? `Favorite ${hash.slice(0, 6)}`
+                : `Recent ${hash.slice(0, 6)}`,
             favorite: source === "favorite",
             timestamp: Date.now(),
         };
@@ -484,15 +622,18 @@ async function processStickerMetadata(sock, stickers, source) {
 }
 
 function queueHistoryStickers(items) {
+    if (IS_LITE) return;
+
     for (const item of items) {
-        if (connectedSocket) {
-            processStickerMetadata(connectedSocket, [item.sticker], item.source)
-                .catch(error => {
-                    log(`Error con stickers de historial: ${error.message}`);
-                });
-        } else {
-            pendingHistoryStickers.push(item);
-        }
+        pendingHistoryStickers.push(item);
+    }
+}
+
+async function processPendingHistoryStickers(sock) {
+    if (IS_LITE || !sock) return;
+
+    for (const item of pendingHistoryStickers.splice(0)) {
+        await processStickerMetadata(sock, [item.sticker], item.source);
     }
 }
 
@@ -520,7 +661,7 @@ function extractHistoryField(buffer, fieldNumber) {
             }
         }
 
-        throw new Error("fin de buffer inesperado");
+        throw new Error("unexpected end of buffer");
     };
 
     while (offset < bytes.length) {
@@ -537,7 +678,7 @@ function extractHistoryField(buffer, fieldNumber) {
             const end = offset + length;
 
             if (end > bytes.length) {
-                throw new Error("longitud inválida");
+                throw new Error("invalid length");
             }
 
             if (field === fieldNumber) {
@@ -587,6 +728,8 @@ function installHistoryStickerCapture() {
 }
 
 async function processRecentStickerBootstrap(sock, message) {
+    if (IS_LITE) return;
+
     const stickers = extractPdoStickerMessages(message);
 
     if (!stickers.length) {
@@ -594,11 +737,11 @@ async function processRecentStickerBootstrap(sock, message) {
     }
 
     await processStickerMetadata(sock, stickers, "recent");
-    log(`Stickers recientes de WhatsApp: ${recentStickers.size}`);
+    log(`Recent stickers from WhatsApp: ${recentStickers.size}`);
 }
 
 async function requestRecentStickers(sock) {
-    if (!sock) {
+    if (IS_LITE || !sock) {
         return;
     }
 
@@ -616,9 +759,9 @@ async function requestRecentStickers(sock) {
                 proto.Message.PeerDataOperationRequestType
                     .SEND_RECENT_STICKER_BOOTSTRAP,
         });
-        log("Solicitando stickers recientes al teléfono...");
+        log("Requesting recent stickers from phone...");
     } catch (error) {
-        log(`No se pudieron pedir stickers recientes: ${error.message}`);
+        log(`Could not request recent stickers: ${error.message}`);
     }
 }
 
@@ -628,7 +771,12 @@ async function refreshFavoriteStickers(sock) {
         return;
     }
 
+    if (Date.now() - favoritesRefreshedAt < 30_000) {
+        return;
+    }
+
     favoritesRefreshing = true;
+    favoritesRefreshedAt = Date.now();
 
     try {
         const collections = ["regular_low", "regular_high", "regular"];
@@ -677,7 +825,7 @@ async function refreshFavoriteStickers(sock) {
                     );
                     mutations.push(...Object.values(mutationMap));
                 } catch (error) {
-                    log(`Snapshot app state ${name}: ${error.message}`);
+                    log(`App state snapshot ${name}: ${error.message}`);
                 }
             }
 
@@ -695,7 +843,7 @@ async function refreshFavoriteStickers(sock) {
                     );
                     mutations.push(...Object.values(mutationMap));
                 } catch (error) {
-                    log(`Parches app state ${name}: ${error.message}`);
+                    log(`App state patches ${name}: ${error.message}`);
                 }
             }
         }
@@ -744,7 +892,7 @@ async function refreshFavoriteStickers(sock) {
                             fromMe: false,
                             remoteJid: "status@broadcast",
                         },
-                        message: { stickerMessage: action },
+                        message: { stickerMessage: normalizeMediaContent(action) },
                     };
 
                     const buffer = await downloadMediaMessage(
@@ -761,7 +909,7 @@ async function refreshFavoriteStickers(sock) {
                     await fs.writeFile(target, buffer);
                 } catch (error) {
                     log(
-                        `No se pudo descargar favorito `
+                        `Could not download favorite `
                         + `${hash.slice(0, 8)}: ${error.message}`
                     );
                     continue;
@@ -773,7 +921,7 @@ async function refreshFavoriteStickers(sock) {
                     hash,
                     file,
                     id: `fav_${stickerFileId(hash)}`,
-                    name: `Favorito ${hash.slice(0, 6)}`,
+                    name: `Favorite ${hash.slice(0, 6)}`,
                     timestamp: Date.now(),
                 });
                 changed = true;
@@ -785,82 +933,20 @@ async function refreshFavoriteStickers(sock) {
             scheduleStickersList();
         }
     } catch (error) {
-        log(`No se pudieron leer stickers favoritos: ${error.message}`);
+        log(`Could not read favorite stickers: ${error.message}`);
     } finally {
         favoritesRefreshing = false;
     }
 
 }
 
-async function saveStickerMedia(sock, message) {
-    if (IS_LITE) return; 
-    const sticker = normalizeStickerMedia(
-        unwrapMessage(message?.message)?.stickerMessage
-    );
-
-    if (!sticker) {
-        return;
-    }
-
-    const id = mediaIdFromKey(message.key);
-
-    if (!id) {
-        return;
-    }
-
-    const target = path.join(MEDIA_DIR, `${id}.webp`);
-
-    if (await fileExists(target)) {
-        emitMediaReady(message, id);
-        return;
-    }
-
-    if (downloadingMedia.has(id)) {
-        return;
-    }
-
-    downloadingMedia.add(id);
-
-    try {
-        await fs.mkdir(MEDIA_DIR, { recursive: true });
-
-        const buffer = await downloadMediaMessage(
-            {
-                key: message.key,
-                message: { stickerMessage: sticker },
-            },
-            "buffer",
-            {},
-            {
-                logger: silentLogger,
-                reuploadRequest: msg => sock.updateMediaMessage(msg),
-            }
-        );
-
-        await fs.writeFile(target, buffer);
-        emitMediaReady(message, id);
-        scheduleStickersList();
-        log(`Sticker guardado: ${id}`);
-    } catch (error) {
-        log(`No se pudo descargar sticker ${id}: ${error.message}`);
-    } finally {
-        downloadingMedia.delete(id);
-    }
-}
-
 function processStickers(sock, items) {
-    if (!Array.isArray(items)) {
+    if (IS_LITE || !Array.isArray(items)) {
         return;
     }
 
     for (const message of items) {
-        if (!isStickerMessage(message)) {
-            continue;
-        }
-
-        saveStickerMedia(sock, message).catch(error => {
-            log(`Error procesando sticker: ${error.message}`);
-        });
+        enqueueMedia(sock, message);
     }
 }
 
@@ -903,13 +989,13 @@ async function loadSnapshot() {
         }
 
         log(
-            `Snapshot cargado: ${chats.size} chats, `
-            + `${contacts.size} contactos, `
-            + `${messages.size} mensajes.`
+            `Snapshot loaded: ${chats.size} chats, `
+            + `${contacts.size} contacts, `
+            + `${messages.size} messages.`
         );
     } catch (error) {
         if (error.code === "ENOENT") {
-            log("No existe snapshot anterior. Se creará uno nuevo.");
+            log("No previous snapshot found. A new one will be created.");
             return;
         }
 
@@ -945,13 +1031,13 @@ function saveSnapshot() {
             await fs.rename(temporaryFile, SNAPSHOT_FILE);
 
             log(
-                `Guardado: ${snapshot.chats.length} chats, `
-                + `${snapshot.contacts.length} contactos, `
-                + `${snapshot.messages.length} mensajes.`
+                `Saved: ${snapshot.chats.length} chats, `
+                + `${snapshot.contacts.length} contacts, `
+                + `${snapshot.messages.length} messages.`
             );
         })
         .catch(error => {
-            log(`Error guardando datos: ${error.message}`);
+            log(`Error saving data: ${error.message}`);
         });
 
     return saveQueue;
@@ -966,14 +1052,14 @@ function emitSnapshot() {
 }
 
 function printHistoryDiagnostics(history) {
-    log("========== HISTORIAL ==========");
-    log(`Chats recibidos: ${history.chats?.length ?? 0}`);
-    log(`Contactos recibidos: ${history.contacts?.length ?? 0}`);
-    log(`Mensajes recibidos: ${history.messages?.length ?? 0}`);
+    log("========== HISTORY ==========");
+    log(`Chats received: ${history.chats?.length ?? 0}`);
+    log(`Contacts received: ${history.contacts?.length ?? 0}`);
+    log(`Messages received: ${history.messages?.length ?? 0}`);
     log(`isLatest: ${history.isLatest ?? false}`);
-    log(`Progress: ${history.progress ?? "sin dato"}`);
-    log(`Sync type: ${history.syncType ?? "sin dato"}`);
-    log("===============================");
+    log(`Progress: ${history.progress ?? "n/a"}`);
+    log(`Sync type: ${history.syncType ?? "n/a"}`);
+    log("============================");
 }
 
 async function handleDeleteChat(command) {
@@ -982,7 +1068,7 @@ async function handleDeleteChat(command) {
     if (typeof chatId !== "string" || !chatId.trim()) {
         emit("delete.result", {
             ok: false,
-            error: "Chat inválido.",
+            error: "Invalid chat.",
         });
         return;
     }
@@ -991,7 +1077,7 @@ async function handleDeleteChat(command) {
         emit("delete.result", {
             ok: false,
             chatId,
-            error: "WhatsApp todavía no está conectado.",
+            error: "WhatsApp is not connected yet.",
         });
         return;
     }
@@ -1030,6 +1116,10 @@ async function handleDeleteChat(command) {
         for (const [key, message] of messages) {
             if (message?.key?.remoteJid === chatId) {
                 messages.delete(key);
+
+                if (message?.key?.id) {
+                    messageIndex.delete(message.key.id);
+                }
             }
         }
 
@@ -1040,9 +1130,9 @@ async function handleDeleteChat(command) {
             chatId,
         });
 
-        log(`Chat eliminado: ${chatId}.`);
+        log(`Chat deleted: ${chatId}.`);
     } catch (error) {
-        log(`Error eliminando chat ${chatId}: ${error.message}`);
+        log(`Error deleting chat ${chatId}: ${error.message}`);
 
         emit("delete.result", {
             ok: false,
@@ -1059,7 +1149,7 @@ async function handleSendSticker(command) {
     if (typeof chatId !== "string" || !chatId.trim()) {
         emit("send.result", {
             ok: false,
-            error: "Chat inválido.",
+            error: "Invalid chat.",
         });
         return;
     }
@@ -1067,7 +1157,7 @@ async function handleSendSticker(command) {
     if (typeof encoded !== "string" || !encoded.trim()) {
         emit("send.result", {
             ok: false,
-            error: "Sticker inválido.",
+            error: "Invalid sticker.",
         });
         return;
     }
@@ -1075,7 +1165,7 @@ async function handleSendSticker(command) {
     if (!connectedSocket) {
         emit("send.result", {
             ok: false,
-            error: "WhatsApp todavía no está conectado.",
+            error: "WhatsApp is not connected yet.",
         });
         return;
     }
@@ -1084,7 +1174,7 @@ async function handleSendSticker(command) {
         const buffer = Buffer.from(encoded, "base64");
 
         if (!buffer.length) {
-            throw new Error("El sticker está vacío.");
+            throw new Error("The sticker is empty.");
         }
 
         const sentMessage = await connectedSocket.sendMessage(
@@ -1093,7 +1183,7 @@ async function handleSendSticker(command) {
         );
 
         if (!sentMessage) {
-            throw new Error("Baileys no devolvió el mensaje enviado.");
+            throw new Error("Baileys did not return the sent message.");
         }
 
         mergeMessages([sentMessage]);
@@ -1103,7 +1193,7 @@ async function handleSendSticker(command) {
         if (id) {
             await fs.mkdir(MEDIA_DIR, { recursive: true });
             await fs.writeFile(path.join(MEDIA_DIR, `${id}.webp`), buffer);
-            emitMediaReady(sentMessage, id);
+            emitMediaReady(sentMessage, id, "sticker", `${id}.webp`);
             scheduleStickersList();
         }
 
@@ -1115,15 +1205,125 @@ async function handleSendSticker(command) {
             message: sentMessage,
         });
 
-        log(`Sticker enviado a ${chatId}.`);
+        log(`Sticker sent to ${chatId}.`);
     } catch (error) {
-        log(`Error enviando sticker: ${error.message}`);
+        log(`Error sending sticker: ${error.message}`);
 
         emit("send.result", {
             ok: false,
             chatId,
             error: error.message,
         });
+    }
+}
+
+async function handleSendImage(command) {
+    const chatId = command.data?.chatId;
+    const encoded = command.data?.data;
+    const mimetype = command.data?.mimetype || "image/jpeg";
+    const caption = typeof command.data?.caption === "string"
+        ? command.data.caption.trim()
+        : "";
+
+    if (typeof chatId !== "string" || !chatId.trim()) {
+        emit("send.result", {
+            ok: false,
+            error: "Invalid chat.",
+        });
+        return;
+    }
+
+    if (typeof encoded !== "string" || !encoded.trim()) {
+        emit("send.result", {
+            ok: false,
+            error: "Invalid image.",
+        });
+        return;
+    }
+
+    if (!connectedSocket) {
+        emit("send.result", {
+            ok: false,
+            error: "WhatsApp is not connected yet.",
+        });
+        return;
+    }
+
+    try {
+        const buffer = Buffer.from(encoded, "base64");
+
+        if (!buffer.length) {
+            throw new Error("The image is empty.");
+        }
+
+        const payload = {
+            image: buffer,
+            mimetype,
+        };
+
+        if (caption) {
+            payload.caption = caption;
+        }
+
+        const sentMessage = await connectedSocket.sendMessage(chatId, payload);
+
+        if (!sentMessage) {
+            throw new Error("Baileys did not return the sent message.");
+        }
+
+        mergeMessages([sentMessage]);
+
+        const id = mediaIdFromKey(sentMessage.key);
+
+        if (id) {
+            const extension = imageExtension(mimetype);
+            const file = `${id}.${extension}`;
+            await fs.mkdir(MEDIA_DIR, { recursive: true });
+            await fs.writeFile(path.join(MEDIA_DIR, file), buffer);
+            emitMediaReady(sentMessage, id, "image", file);
+        }
+
+        await saveSnapshot();
+
+        emit("send.result", {
+            ok: true,
+            chatId,
+            message: sentMessage,
+        });
+
+        log(`Image sent to ${chatId}.`);
+    } catch (error) {
+        log(`Error sending image: ${error.message}`);
+
+        emit("send.result", {
+            ok: false,
+            chatId,
+            error: error.message,
+        });
+    }
+}
+
+async function handleMediaRequest(command) {
+    if (IS_LITE || !connectedSocket) {
+        return;
+    }
+
+    const items = Array.isArray(command.data?.items)
+        ? command.data.items
+        : [];
+
+    for (const item of items) {
+        const id = typeof item?.id === "string" ? item.id : "";
+
+        if (!id) {
+            continue;
+        }
+
+        const message = messageIndex.get(id);
+
+        if (message) {
+            enqueueMedia(connectedSocket, message);
+        }
     }
 }
 
@@ -1138,18 +1338,33 @@ async function handleCommand(command) {
         return;
     }
 
+    if (command?.type === "sendImage") {
+        await handleSendImage(command);
+        return;
+    }
+
+    if (command?.type === "media.request") {
+        await handleMediaRequest(command);
+        return;
+    }
+
     if (command?.type === "stickers.request") {
-      if (IS_LITE) return;
+        if (IS_LITE) return;
 
-      emitStickersList().catch(error => {
-          log(`Error listando stickers: ${error.message}`);
-      });
+        emitStickersList().catch(error => {
+            log(`Error listing stickers: ${error.message}`);
+        });
 
-      refreshFavoriteStickers(connectedSocket)
-          .then(() => emitStickersList())
-          .catch(error => {
-              log(`Error actualizando favoritos: ${error.message}`);
-          });
+        (async () => {
+            await processPendingHistoryStickers(connectedSocket);
+            await refreshFavoriteStickers(connectedSocket);
+            requestRecentStickers(connectedSocket);
+            await emitStickersList();
+        })().catch(error => {
+            log(`Error updating stickers: ${error.message}`);
+        });
+
+        return;
     }
 
     if (command?.type !== "send") {
@@ -1162,7 +1377,7 @@ async function handleCommand(command) {
     if (typeof chatId !== "string" || !chatId.trim()) {
         emit("send.result", {
             ok: false,
-            error: "Chat inválido.",
+            error: "Invalid chat.",
         });
         return;
     }
@@ -1170,7 +1385,7 @@ async function handleCommand(command) {
     if (typeof text !== "string" || !text.trim()) {
         emit("send.result", {
             ok: false,
-            error: "El mensaje está vacío.",
+            error: "The message is empty.",
         });
         return;
     }
@@ -1178,7 +1393,7 @@ async function handleCommand(command) {
     if (!connectedSocket) {
         emit("send.result", {
             ok: false,
-            error: "WhatsApp todavía no está conectado.",
+            error: "WhatsApp is not connected yet.",
         });
         return;
     }
@@ -1190,7 +1405,7 @@ async function handleCommand(command) {
         );
 
         if (!sentMessage) {
-            throw new Error("Baileys no devolvió el mensaje enviado.");
+            throw new Error("Baileys did not return the sent message.");
         }
 
         mergeMessages([sentMessage]);
@@ -1203,9 +1418,9 @@ async function handleCommand(command) {
             message: sentMessage,
         });
 
-        log(`Mensaje enviado a ${chatId}.`);
+        log(`Message sent to ${chatId}.`);
     } catch (error) {
-        log(`Error enviando mensaje: ${error.message}`);
+        log(`Error sending message: ${error.message}`);
 
         emit("send.result", {
             ok: false,
@@ -1228,12 +1443,12 @@ commandInput.on("line", line => {
     try {
         command = JSON.parse(line);
     } catch {
-        log("Se recibió un comando JSON inválido.");
+        log("Received an invalid JSON command.");
         return;
     }
 
     handleCommand(command).catch(error => {
-        log(`Error procesando comando: ${error.message}`);
+        log(`Error processing command: ${error.message}`);
 
         emit("send.result", {
             ok: false,
@@ -1268,10 +1483,10 @@ async function start() {
         sock.ev.on("creds.update", saveCreds);
 
         sock.ev.on("messaging-history.status", status => {
-            log("ESTADO DE SINCRONIZACIÓN:");
-            log(`Tipo: ${status.syncType ?? "sin dato"}`);
-            log(`Estado: ${status.status ?? "sin dato"}`);
-            log(`Explícito: ${status.explicit ?? "sin dato"}`);
+            log("SYNC STATUS:");
+            log(`Type: ${status.syncType ?? "n/a"}`);
+            log(`Status: ${status.status ?? "n/a"}`);
+            log(`Explicit: ${status.explicit ?? "n/a"}`);
         });
 
         sock.ev.on("messaging-history.set", async history => {
@@ -1281,11 +1496,10 @@ async function start() {
             mergeItems(contacts, history.contacts);
             mergeMessages(history.messages);
 
-            log(`Mensajes únicos acumulados: ${messages.size}`);
+            log(`Total unique messages: ${messages.size}`);
 
             emitSnapshot();
             await saveSnapshot();
-            processStickers(sock, history.messages ?? []);
         });
 
         sock.ev.on("connection.update", ({
@@ -1294,7 +1508,7 @@ async function start() {
             lastDisconnect,
         }) => {
             if (qr) {
-                log("QR generado. Esperando vinculación...");
+                log("QR generated. Waiting for device linking...");
 
                 qrcode.generate(qr, { small: true }, code => {
                     emit("qr", { code });
@@ -1304,28 +1518,11 @@ async function start() {
             if (connection === "open") {
                 connectedSocket = sock;
 
-                log("WhatsApp conectado.");
+                log("WhatsApp connected.");
 
                 emit("connection", {
                     status: "connected",
                 });
-
-                processStickers(sock, [...messages.values()]);
-
-                refreshFavoriteStickers(sock)
-                    .then(() => scheduleStickersList())
-                    .catch(error => {
-                        log(`Error actualizando favoritos: ${error.message}`);
-                    });
-
-                requestRecentStickers(sock);
-
-                for (const item of pendingHistoryStickers.splice(0)) {
-                    processStickerMetadata(sock, [item.sticker], item.source)
-                        .catch(error => {
-                            log(`Error con stickers de historial: ${error.message}`);
-                        });
-                }
             }
 
             if (connection === "close") {
@@ -1336,7 +1533,7 @@ async function start() {
                 const code =
                     lastDisconnect?.error?.output?.statusCode;
 
-                log(`Conexión cerrada: ${code ?? "desconocido"}`);
+                log(`Connection closed: ${code ?? "unknown"}`);
 
                 emit("connection", {
                     status: "disconnected",
@@ -1344,7 +1541,7 @@ async function start() {
                 });
 
                 if (code === DisconnectReason.loggedOut) {
-                    log("Sesión cerrada. No se reconectará.");
+                    log("Session logged out. It will not reconnect.");
                     return;
                 }
 
@@ -1352,13 +1549,13 @@ async function start() {
                     clearTimeout(reconnectTimer);
                 }
 
-                log("Reconectando en 3 segundos...");
+                log("Reconnecting in 3 seconds...");
 
                 reconnectTimer = setTimeout(() => {
                     isStarting = false;
 
                     start().catch(error => {
-                        log(`Error al reconectar: ${error.message}`);
+                        log(`Error reconnecting: ${error.message}`);
                     });
                 }, 3000);
             }
@@ -1370,11 +1567,11 @@ async function start() {
             mergeMessages(received);
 
             log(
-                `Mensajes nuevos: ${received.length} `
-                + `(tipo: ${event.type ?? "desconocido"})`
+                `New messages: ${received.length} `
+                + `(type: ${event.type ?? "unknown"})`
             );
 
-            log(`Mensajes únicos acumulados: ${messages.size}`);
+            log(`Total unique messages: ${messages.size}`);
 
             emit("messages.upsert", {
                 messages: received,
@@ -1383,12 +1580,11 @@ async function start() {
 
             for (const message of received) {
                 processRecentStickerBootstrap(sock, message).catch(error => {
-                    log(`Error procesando stickers recientes: ${error.message}`);
+                    log(`Error processing recent stickers: ${error.message}`);
                 });
             }
 
             await saveSnapshot();
-            processStickers(sock, received);
         });
 
         sock.ev.on("messages.update", async updates => {
@@ -1428,15 +1624,20 @@ async function start() {
     }
 }
 
-installHistoryStickerCapture();
+if (!IS_LITE) {
+    installHistoryStickerCapture();
+}
 
 await loadSnapshot();
-await loadStickerFavorites();
+
+if (!IS_LITE) {
+    await loadStickerFavorites();
+}
 
 emitSnapshot();
 
 start().catch(error => {
-    log(`Error fatal: ${error.stack ?? error}`);
+    log(`Fatal error: ${error.stack ?? error}`);
     process.exit(1);
 });
 

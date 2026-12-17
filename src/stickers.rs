@@ -1,9 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Cursor;
+use std::path::Path;
 
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
-use image::{ExtendedColorType, GenericImageView};
+use image::{ExtendedColorType, GenericImageView, ImageFormat};
 
 const MAX_STICKER_CELL_ROWS: u32 = 15;
 const MAX_STICKER_SEND_SIZE: u32 = 512;
@@ -12,22 +13,6 @@ pub struct StickerImage {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<[u8; 4]>,
-}
-
-pub fn sanitize_id(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-pub fn media_path(id: &str) -> PathBuf {
-    PathBuf::from("bridge/data/media").join(format!("{}.webp", sanitize_id(id)))
 }
 
 fn display_limits() -> (u32, u32) {
@@ -91,10 +76,10 @@ pub fn decode_sticker_sized(
 
 pub fn prepare_sticker(path: &Path) -> Result<Vec<u8>, String> {
     let data = fs::read(path)
-        .map_err(|error| format!("No se pudo leer el archivo: {error}"))?;
+        .map_err(|error| format!("Could not read file: {error}"))?;
 
     if data.is_empty() {
-        return Err("El archivo está vacío".to_string());
+        return Err("The file is empty".to_string());
     }
 
     let is_webp = path
@@ -107,12 +92,12 @@ pub fn prepare_sticker(path: &Path) -> Result<Vec<u8>, String> {
     }
 
     let image = image::load_from_memory(&data)
-        .map_err(|_| "Formato de imagen no soportado".to_string())?;
+        .map_err(|_| "Unsupported image format".to_string())?;
 
     let (source_width, source_height) = image.dimensions();
 
     if source_width == 0 || source_height == 0 {
-        return Err("La imagen no es válida".to_string());
+        return Err("The image is not valid".to_string());
     }
 
     let scale = (MAX_STICKER_SEND_SIZE as f64 / source_width as f64)
@@ -130,14 +115,47 @@ pub fn prepare_sticker(path: &Path) -> Result<Vec<u8>, String> {
 
     let rgba = resized.to_rgba8();
     let mut output = Vec::new();
-
     WebPEncoder::new_lossless(&mut output)
         .encode(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8)
-        .map_err(|error| format!("No se pudo convertir a WebP: {error}"))?;
+        .map_err(|error| format!("Could not convert to WebP: {error}"))?;
 
     if output.len() > 1_000_000 {
-        return Err("El sticker supera el límite de 1 MB".to_string());
+        return Err("Sticker exceeds the 1 MB limit".to_string());
     }
 
     Ok(output)
+}
+
+pub fn prepare_image(path: &Path) -> Result<(Vec<u8>, &'static str), String> {
+    let data = fs::read(path)
+        .map_err(|error| format!("Could not read file: {error}"))?;
+
+    if data.is_empty() {
+        return Err("The file is empty".to_string());
+    }
+
+    if data.len() > 25 * 1024 * 1024 {
+        return Err("Image exceeds the 25 MB limit".to_string());
+    }
+
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "jpg" | "jpeg" => Ok((data, "image/jpeg")),
+        "png" => Ok((data, "image/png")),
+        "webp" => {
+            let image = image::load_from_memory(&data)
+                .map_err(|_| "Unsupported image format".to_string())?;
+            let mut output = Cursor::new(Vec::new());
+            image
+                .write_to(&mut output, ImageFormat::Png)
+                .map_err(|error| format!("Could not convert image: {error}"))?;
+            Ok((output.into_inner(), "image/png"))
+        }
+        _ => Err("Unsupported image format. Use PNG, JPG or WebP.".to_string()),
+    }
 }

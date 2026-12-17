@@ -87,6 +87,7 @@ install_system_packages() {
     local missing_npm=0
     local missing_thunar=0
     local missing_zenity=0
+    local missing_notify=0
 
     if ! have node || [ "$(node_major)" -lt 20 ]; then
         missing_node=1
@@ -104,6 +105,10 @@ install_system_packages() {
         missing_zenity=1
     fi
 
+    if ! have notify-send; then
+        missing_notify=1
+    fi
+
     if [ "$SKIP_DEPS" -eq 1 ]; then
         if [ "$missing_node" -eq 1 ]; then
             warn "Node.js 20 or newer is required."
@@ -119,6 +124,10 @@ install_system_packages() {
 
         if [ "$missing_zenity" -eq 1 ]; then
             warn "A graphical file chooser (zenity, kdialog or yad) is required for image sending."
+        fi
+
+        if [ "$missing_notify" -eq 1 ]; then
+            warn "notify-send (libnotify) is recommended for desktop notifications."
         fi
 
         return
@@ -140,7 +149,7 @@ install_system_packages() {
         packages+=("zenity")
     fi
 
-    if [ "${#packages[@]}" -eq 0 ]; then
+    if [ "${#packages[@]}" -eq 0 ] && [ "$missing_notify" -eq 0 ]; then
         return
     fi
 
@@ -157,16 +166,32 @@ install_system_packages() {
     fi
 
     if have pacman; then
+        if [ "$missing_notify" -eq 1 ]; then
+            packages+=("libnotify")
+        fi
+
         log "Installing packages with pacman: ${packages[*]}"
         $sudo_cmd pacman -S --needed --noconfirm "${packages[@]}"
     elif have apt-get; then
+        if [ "$missing_notify" -eq 1 ]; then
+            packages+=("libnotify-bin")
+        fi
+
         log "Installing packages with apt: ${packages[*]}"
         $sudo_cmd apt-get update
         $sudo_cmd apt-get install -y "${packages[@]}"
     elif have dnf; then
+        if [ "$missing_notify" -eq 1 ]; then
+            packages+=("libnotify")
+        fi
+
         log "Installing packages with dnf: ${packages[*]}"
         $sudo_cmd dnf install -y "${packages[@]}"
     elif have zypper; then
+        if [ "$missing_notify" -eq 1 ]; then
+            packages+=("libnotify-tools")
+        fi
+
         log "Installing packages with zypper: ${packages[*]}"
         $sudo_cmd zypper --non-interactive install "${packages[@]}"
     else

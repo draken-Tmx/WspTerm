@@ -8,7 +8,7 @@ WspTerm is a keyboard-driven WhatsApp client that runs in your terminal. It uses
 
 WhatsApp Web is heavy, and Electron clients use hundreds of megabytes just to read a message. WspTerm stays out of your way: it starts in the terminal you already have open, works with the keyboard, and gives you two modes depending on what you need.
 
-- **Normal mode** is for people who want a full terminal WhatsApp client: images, stickers, statuses and chat history without a browser tab.
+- **Normal mode** is for people who want a full terminal WhatsApp client: images, stickers and chat history without a browser tab.
 - **Lite mode** is for people working in the terminal who just need to reply fast: messages only, no media downloads, no sticker sync and no image rendering.
 
 No browser, no Electron, no account changes. Your WhatsApp session stays local in `bridge/auth-data/`.
@@ -18,10 +18,11 @@ No browser, no Electron, no account changes. Your WhatsApp session stays local i
 - Browse chats and conversations from your WhatsApp account.
 - Search chats and contacts with `/`.
 - Read and send messages.
+- Unread counters per chat and in the header, with automatic read receipts when opening a conversation and `u` to mark a chat unread.
+- Desktop notifications for new messages in chats that are not open.
 - Send images with a graphical file chooser (`Ctrl+O` or `/image`).
 - View received images and stickers inline when the terminal supports images.
 - Browse and send stickers from your WhatsApp account.
-- View WhatsApp statuses.
 - Customize chat display names.
 - Delete chats with confirmation.
 - Keyboard and Vim-style navigation.
@@ -43,6 +44,7 @@ No browser, no Electron, no account changes. Your WhatsApp session stays local i
 - Rust 1.85 or newer (the project uses the 2024 edition).
 - Node.js 20 or newer and npm.
 - `thunar` and `zenity` for the graphical image picker on Xfce (or `kdialog` on KDE).
+- `notify-send` (`libnotify`) for desktop notifications.
 - A terminal with image support for inline media:
   - VS Code integrated terminal: enable `terminal.integrated.enableImages`.
   - Kitty, WezTerm, iTerm2, foot, Ghostty, Konsole, or a Sixel-capable terminal.
@@ -58,7 +60,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` checks for Node.js, npm, Rust, Thunar and Zenity, installs missing packages with your system package manager when possible, installs the bridge dependencies, builds the release binary, and creates a `wspterm` launcher in `~/.local/bin`.
+`install.sh` checks for Node.js, npm, Rust, Thunar, Zenity and `notify-send`, installs missing packages with your system package manager when possible, installs the bridge dependencies, builds the release binary, and creates a `wspterm` launcher in `~/.local/bin`.
 
 If `~/.local/bin` is not in your `PATH`, add it to your shell configuration:
 
@@ -86,7 +88,7 @@ wspterm --lite
    Arch Linux:
 
    ```bash
-   sudo pacman -S --needed nodejs npm thunar zenity
+  sudo pacman -S --needed nodejs npm thunar zenity libnotify
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
    source "$HOME/.cargo/env"
    ```
@@ -95,7 +97,7 @@ wspterm --lite
 
    ```bash
    sudo apt update
-   sudo apt install -y nodejs npm thunar zenity
+  sudo apt install -y nodejs npm thunar zenity libnotify-bin
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
    source "$HOME/.cargo/env"
    ```
@@ -131,8 +133,8 @@ To link a different account, stop WspTerm and remove or back up `bridge/auth-dat
 
 | Mode | What it does |
 |---|---|
-| **Normal** | Full multimedia: images, stickers, statuses, inline previews and media downloads on demand. |
-| **Lite** | Messages only: no media downloads, no sticker sync, no image rendering, no statuses. Starts faster and uses less memory. |
+| **Normal** | Full multimedia: images, stickers, inline previews and media downloads on demand. |
+| **Lite** | Messages only: no media downloads, no sticker sync and no image rendering. Starts faster and uses less memory. |
 
 Both modes use the same WhatsApp session and chat history. In Lite mode, the bridge skips sticker and media work entirely.
 
@@ -171,6 +173,7 @@ WspTerm opens the system file chooser for images (`png`, `jpg`, `jpeg`, `webp`),
 | `/` | Search chats and contacts |
 | `Esc` | Clear search or close the current screen |
 | `e` | Edit chat display name |
+| `u` | Mark selected chat as unread |
 | `Delete` / `Backspace` | Request chat deletion (with confirmation) |
 
 ### Conversations
@@ -206,15 +209,6 @@ WspTerm opens the system file chooser for images (`png`, `jpg`, `jpeg`, `webp`),
 | `Backspace` | Delete previous character |
 | `Enter` | Finish search |
 | `Esc` | Cancel search |
-
-### Statuses (Normal mode)
-
-| Key | Action |
-|---|---|
-| `↑` / `↓` | Scroll status |
-| `PageUp` / `PageDown` | Scroll eight lines |
-| `←` / `→` | Change selected status |
-| `Esc` | Close statuses |
 
 ### Message Commands
 
@@ -256,6 +250,8 @@ Then reload the VS Code window or close and reopen the integrated terminal. With
 **Images do not render in VS Code.** Enable `terminal.integrated.enableImages` and reopen the terminal.
 
 **The image picker does not open.** Check that `zenity` (or `kdialog`) is installed and that `DISPLAY` or `WAYLAND_DISPLAY` is available in the terminal.
+
+**Desktop notifications do not appear.** Check that `notify-send` is installed (`libnotify` on Arch, `libnotify-bin` on Debian/Ubuntu).
 
 **The app does not start from another directory.** Run it from the repository root or use the `wspterm` launcher created by `install.sh`.
 

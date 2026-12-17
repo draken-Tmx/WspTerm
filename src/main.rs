@@ -47,7 +47,6 @@ const MAX_PREVIEW_CACHE: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Chats,
-    Estados,
     Llamadas,
 }
 
@@ -60,8 +59,7 @@ pub enum Edition {
 impl Tab {
     pub fn next(self) -> Self {
         match self {
-            Self::Chats => Self::Estados,
-            Self::Estados => Self::Llamadas,
+            Self::Chats => Self::Llamadas,
             Self::Llamadas => Self::Chats,
         }
     }
@@ -69,8 +67,7 @@ impl Tab {
     pub fn previous(self) -> Self {
         match self {
             Self::Chats => Self::Llamadas,
-            Self::Estados => Self::Chats,
-            Self::Llamadas => Self::Estados,
+            Self::Llamadas => Self::Chats,
         }
     }
 }
@@ -80,6 +77,13 @@ pub struct Chat {
     pub name: String,
     pub pn_jid: Option<String>,
     explicit_name: Option<String>,
+    pub unread: u32,
+}
+
+#[derive(Clone)]
+pub struct Notification {
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Clone)]
@@ -91,14 +95,6 @@ pub struct Message {
     pub status: u8,
 }
 
-#[derive(Clone)]
-pub struct Status {
-    pub id: String,
-    pub sender_id: String,
-    pub sender_name: String,
-    pub text: String,
-    pub timestamp: i64,
-}
 
 #[derive(Clone)]
 pub struct StickerEntry {
@@ -129,7 +125,6 @@ pub enum Screen {
     Home,
     Conversation,
     Linking,
-    Status,
     Stickers,
 }
 
@@ -145,13 +140,11 @@ pub struct App {
     pub message_input: String,
     pub send_status: String,
     pub running: bool,
+    notifications: Vec<Notification>,
     pub messages: HashMap<String, Vec<Message>>,
     pub conversation_scroll: usize,
     pub qr_code: String,
     pub connection_status: String,
-    pub statuses: Vec<Status>,
-    pub selected_status: usize,
-    pub status_scroll: usize,
     pub media: HashMap<String, MediaFile>,
     pub stickers: HashMap<String, stickers::StickerImage>,
     media_protocols: HashMap<String, Protocol>,
@@ -189,13 +182,11 @@ impl App {
             message_input: String::new(),
             send_status: String::new(),
             running: true,
+            notifications: Vec::new(),
             messages: HashMap::new(),
             conversation_scroll: 0,
             qr_code: String::new(),
             connection_status: "Waiting for WhatsApp connection...".to_string(),
-            statuses: Vec::new(),
-            selected_status: 0,
-            status_scroll: 0,
             media: HashMap::new(),
             stickers: HashMap::new(),
             media_protocols: HashMap::new(),
@@ -332,7 +323,8 @@ impl App {
         }
 
         self.selected_index = self.selected_index.min(visible.len() - 1);
-        self.selected_chat = Some(visible[self.selected_index]);
+        let chat_index = visible[self.selected_index];
+        self.selected_chat = Some(chat_index);
         self.screen = Screen::Conversation;
         self.message_input.clear();
         self.send_status.clear();
@@ -408,59 +400,6 @@ impl App {
             })
             .map(|(index, _)| index)
             .collect()
-    }
-
-    pub fn move_status_selection(&mut self, down: bool) {
-        if self.statuses.is_empty() {
-            self.selected_status = 0;
-            return;
-        }
-
-        if self.selected_status >= self.statuses.len() {
-            self.selected_status = self.statuses.len() - 1;
-            return;
-        }
-
-        if down {
-            self.selected_status =
-                (self.selected_status + 1) % self.statuses.len();
-        } else {
-            self.selected_status = if self.selected_status == 0 {
-                self.statuses.len() - 1
-            } else {
-                self.selected_status - 1
-            };
-        }
-
-        self.status_scroll = 0;
-    }
-
-    pub fn open_status(&mut self) {
-        if self.statuses.is_empty() {
-            return;
-        }
-
-        self.selected_status =
-            self.selected_status.min(self.statuses.len() - 1);
-        self.status_scroll = 0;
-        self.screen = Screen::Status;
-    }
-
-    pub fn close_status(&mut self) {
-        self.screen = Screen::Home;
-        self.status_scroll = 0;
-    }
-
-    pub fn selected_status(&self) -> Option<&Status> {
-        self.statuses.get(self.selected_status)
-    }
-
-    pub fn scroll_status_up(&mut self, amount: usize) {
-        self.status_scroll = self.status_scroll.saturating_add(amount);
-    }
-
-    pub fn scroll_status_down(&mut self, amount: usize) {
-        self.status_scroll = self.status_scroll.saturating_sub(amount);
     }
 
     pub fn set_image_picker(&mut self, picker: Picker) {
@@ -647,14 +586,6 @@ impl App {
                 }
             }
 
-            Screen::Status => {
-                if let Some(status) = self.selected_status() {
-                    if is_media_text(&status.text) {
-                        targets.push((status.id.clone(), "status@broadcast".to_string()));
-                    }
-                }
-            }
-
             _ => {}
         }
 
@@ -794,6 +725,33 @@ impl App {
         self.selected_chat.and_then(|index| self.chats.get(index))
     }
 
+    pub fn total_unread(&self) -> u32 {
+        self.chats
+            .iter()
+            .filter(|chat| !is_channel_jid(&chat.id))
+            .map(|chat| chat.unread)
+            .sum()
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    pub fn request_mark_unread(&mut self) -> Option<String> {
+        if self.active_tab != Tab::Chats {
+            return None;
+        }
+
+        self.send_status.clear();
+
+        let chat_index = *self
+            .visible_chat_indices()
+            .get(self.selected_index)?;
+        let chat = self.chats.get(chat_index)?;
+
+        Some(chat.id.clone())
+    }
+
     pub fn selected_messages(&self) -> &[Message] {
         let Some(chat) = self.selected_chat() else {
             return &[];
@@ -905,7 +863,7 @@ impl App {
                 }
 
                 if let Some(messages) = data.get("messages") {
-                    self.ingest_messages(messages);
+                    self.ingest_messages(messages, false);
                 }
             }
 
@@ -919,9 +877,9 @@ impl App {
 
             "messages.upsert" => {
                 if let Some(messages) = data.get("messages") {
-                    self.ingest_messages(messages);
+                    self.ingest_messages(messages, true);
                 } else {
-                    self.ingest_messages(data);
+                    self.ingest_messages(data, true);
                 }
             }
 
@@ -1008,6 +966,17 @@ impl App {
                 }
             }
 
+            "read.result" => {
+                if data.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let error = data
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Could not update read state");
+
+                    self.send_status = format!("Error: {error}");
+                }
+            }
+
             "delete.result" => {
                 if data.get("ok").and_then(Value::as_bool) == Some(true) {
                     if let Some(chat_id) = data.get("chatId").and_then(Value::as_str) {
@@ -1028,7 +997,7 @@ impl App {
             "send.result" => {
                 if data.get("ok").and_then(Value::as_bool) == Some(true) {
                     if let Some(message) = data.get("message") {
-                        self.ingest_messages(&json!([message]));
+                        self.ingest_messages(&json!([message]), false);
                     }
 
                     self.send_status = "Message sent".to_string();
@@ -1148,7 +1117,7 @@ impl App {
         }
     }
 
-    fn ingest_messages(&mut self, data: &Value) {
+    fn ingest_messages(&mut self, data: &Value, live: bool) {
         let Some(messages) = data.as_array() else {
             return;
         };
@@ -1169,7 +1138,6 @@ impl App {
                 .unwrap_or("");
 
             if normalize_jid(remote_jid) == "status@broadcast" {
-                self.ingest_status(key, value);
                 continue;
             }
 
@@ -1233,29 +1201,61 @@ impl App {
                 status,
             };
 
-            let chat_messages = self.messages.entry(chat_id).or_default();
+            let chat_index = self
+                .chats
+                .iter()
+                .position(|chat| chat.id == chat_id);
+            let chat_open = chat_index.is_some_and(|index| {
+                self.screen == Screen::Conversation
+                    && self.selected_chat == Some(index)
+            });
+            let notification = if live && !message.from_me && !chat_open {
+                chat_index
+                    .and_then(|index| self.chats.get(index))
+                    .map(|chat| Notification {
+                        title: chat.name.clone(),
+                        body: message.text.clone(),
+                    })
+            } else {
+                None
+            };
+            let mut inserted = false;
 
-            if !message.id.is_empty() {
-                if let Some(existing) = chat_messages.iter_mut().find(|existing| {
-                    existing.id == message.id
-                }) {
-                    existing.status = existing.status.max(message.status);
+            {
+                let chat_messages = self.messages.entry(chat_id.clone()).or_default();
 
-                    if existing.text.is_empty() {
-                        existing.text = message.text;
+                if !message.id.is_empty() {
+                    if let Some(existing) = chat_messages.iter_mut().find(|existing| {
+                        existing.id == message.id
+                    }) {
+                        existing.status = existing.status.max(message.status);
+
+                        if existing.text.is_empty() {
+                            existing.text = message.text;
+                        }
+
+                        if existing.timestamp == 0 {
+                            existing.timestamp = message.timestamp;
+                        }
+
+                        chat_messages.sort_by_key(|item| item.timestamp);
+                    } else {
+                        chat_messages.push(message);
+                        chat_messages.sort_by_key(|item| item.timestamp);
+                        inserted = true;
                     }
-
-                    if existing.timestamp == 0 {
-                        existing.timestamp = message.timestamp;
-                    }
-
+                } else {
+                    chat_messages.push(message);
                     chat_messages.sort_by_key(|item| item.timestamp);
-                    continue;
+                    inserted = true;
                 }
             }
 
-            chat_messages.push(message);
-            chat_messages.sort_by_key(|item| item.timestamp);
+            if inserted {
+                if let Some(notification) = notification {
+                    self.notifications.push(notification);
+                }
+            }
         }
     }
 
@@ -1324,6 +1324,7 @@ impl App {
                         .map(str::to_string)
                 });
 
+            let unread = parse_unread(value);
             let incoming_aliases = aliases_for(id, pn_jid.as_deref());
             let existing_id = incoming_aliases
                 .iter()
@@ -1342,6 +1343,10 @@ impl App {
                     if explicit_name.is_some() {
                         existing.explicit_name = explicit_name.clone();
                     }
+
+                    if let Some(unread) = unread {
+                        existing.unread = unread;
+                    }
                 }
 
                 existing_id
@@ -1357,6 +1362,7 @@ impl App {
                     name,
                     pn_jid: pn_jid.clone(),
                     explicit_name,
+                    unread: unread.unwrap_or(0),
                 });
 
                 id.to_string()
@@ -1468,6 +1474,7 @@ impl App {
                         name: resolved_name,
                         pn_jid: pn_jid.clone(),
                         explicit_name: name,
+                        unread: 0,
                     });
 
                     for alias in aliases {
@@ -1511,97 +1518,6 @@ impl App {
         }
 
     }
-    fn ingest_status(&mut self, key: &Value, value: &Value) {
-        if self.edition == Edition::Lite {
-            return;
-        }
-
-        let Some(message) = value.get("message") else {
-            return;
-        };
-
-        let Some(text) = extract_message_text(message) else {
-            return;
-        };
-
-        let id = key
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let from_me = key
-            .get("fromMe")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let mut sender_id = key
-            .get("participant")
-            .and_then(Value::as_str)
-            .or_else(|| key.get("participantAlt").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-
-        if sender_id.is_empty() && from_me {
-            sender_id = "me".to_string();
-        }
-
-        let sender_name = if sender_id == "me" {
-            "You".to_string()
-        } else {
-            self.resolve_name(&sender_id, None, None)
-        };
-
-        let timestamp = value
-            .get("messageTimestamp")
-            .and_then(parse_integer)
-            .unwrap_or(0);
-
-        if !id.is_empty() {
-            if let Some(existing) = self.statuses.iter_mut().find(|status| {
-                status.id == id
-            }) {
-                if existing.text.is_empty() {
-                    existing.text = text;
-                }
-
-                if existing.timestamp == 0 {
-                    existing.timestamp = timestamp;
-                }
-
-                if !sender_id.is_empty() {
-                    existing.sender_id = sender_id;
-                    existing.sender_name = sender_name;
-                }
-
-                self.sort_statuses();
-                return;
-            }
-        }
-
-        self.statuses.push(Status {
-            id,
-            sender_id,
-            sender_name,
-            text,
-            timestamp,
-        });
-
-        self.sort_statuses();
-    }
-
-    fn sort_statuses(&mut self) {
-        self.statuses.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
-        if self.statuses.is_empty() {
-            self.selected_status = 0;
-        } else {
-            self.selected_status =
-                self.selected_status.min(self.statuses.len() - 1);
-        }
-    
-
-    }
 }
 
 fn parse_integer(value: &Value) -> Option<i64> {
@@ -1609,6 +1525,16 @@ fn parse_integer(value: &Value) -> Option<i64> {
         .as_i64()
         .or_else(|| value.as_u64().and_then(|number| i64::try_from(number).ok()))
         .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+}
+
+fn parse_unread(value: &Value) -> Option<u32> {
+    let raw = value.get("unreadCount").and_then(parse_integer)?;
+
+    Some(if raw < 0 {
+        1
+    } else {
+        raw.min(u32::MAX as i64) as u32
+    })
 }
 
 fn unwrap_message(message: &Value) -> &Value {
@@ -1835,7 +1761,7 @@ fn load_snapshot(app: &mut App) -> io::Result<()> {
     }
 
     if let Some(messages) = snapshot.get("messages") {
-        app.ingest_messages(messages);
+        app.ingest_messages(messages, false);
     }
 
     Ok(())
@@ -1888,6 +1814,78 @@ fn start_bridge(edition: Edition) -> io::Result<(Child, Receiver<Value>, ChildSt
     });
 
     Ok((child, rx, stdin))
+}
+
+fn chat_open(stdin: &mut ChildStdin, chat_id: &str) -> io::Result<()> {
+    let command = json!({
+        "type": "chat.open",
+        "data": {
+            "chatId": chat_id,
+        }
+    });
+
+    serde_json::to_writer(&mut *stdin, &command)
+        .map_err(io::Error::other)?;
+
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+
+    Ok(())
+}
+
+fn chat_close(stdin: &mut ChildStdin, chat_id: &str) -> io::Result<()> {
+    let command = json!({
+        "type": "chat.close",
+        "data": {
+            "chatId": chat_id,
+        }
+    });
+
+    serde_json::to_writer(&mut *stdin, &command)
+        .map_err(io::Error::other)?;
+
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+
+    Ok(())
+}
+
+fn mark_unread(stdin: &mut ChildStdin, chat_id: &str) -> io::Result<()> {
+    let command = json!({
+        "type": "markUnread",
+        "data": {
+            "chatId": chat_id,
+        }
+    });
+
+    serde_json::to_writer(&mut *stdin, &command)
+        .map_err(io::Error::other)?;
+
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+
+    Ok(())
+}
+
+fn notify_desktop(notification: &Notification) {
+    let body: String = notification
+        .body
+        .chars()
+        .take(180)
+        .collect();
+
+    let _ = Command::new("notify-send")
+        .args([
+            "-a",
+            "WspTerm",
+            "-u",
+            "normal",
+            &notification.title,
+            &body,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn send_message(
@@ -2143,7 +2141,7 @@ fn select_edition() -> io::Result<Option<Edition>> {
                 write!(stdout, "    WspTerm Normal\r\n")?;
             }
 
-            write!(stdout, "    Full multimedia: images, stickers and statuses\r\n\r\n")?;
+            write!(stdout, "    Full multimedia: images and stickers\r\n\r\n")?;
 
             if selected == 1 {
                 write!(stdout, "  > WspTerm Lite\r\n")?;
@@ -2269,6 +2267,10 @@ fn main() -> io::Result<()> {
             app.handle_bridge_event(bridge_event);
             dirty = true;
             media_dirty = true;
+        }
+
+        for notification in app.take_notifications() {
+            notify_desktop(&notification);
         }
 
         if media_dirty {
@@ -2484,44 +2486,6 @@ fn main() -> io::Result<()> {
                         continue;
                     }
 
-                    if app.screen == Screen::Status {
-                        media_dirty = true;
-
-                        match key.code {
-                            KeyCode::Esc => {
-                                app.close_status();
-                            }
-
-                            KeyCode::Up => {
-                                app.scroll_status_up(1);
-                            }
-
-                            KeyCode::Down => {
-                                app.scroll_status_down(1);
-                            }
-
-                            KeyCode::PageUp => {
-                                app.scroll_status_up(8);
-                            }
-
-                            KeyCode::PageDown => {
-                                app.scroll_status_down(8);
-                            }
-
-                            KeyCode::Left => {
-                                app.move_status_selection(false);
-                            }
-
-                            KeyCode::Right => {
-                                app.move_status_selection(true);
-                            }
-
-                            _ => {}
-                        }
-
-                        continue;
-                    }
-
                     if app.screen == Screen::Linking {
                         match key.code {
                             KeyCode::Esc => {
@@ -2541,7 +2505,16 @@ fn main() -> io::Result<()> {
                     if app.screen == Screen::Conversation {
                         match key.code {
                             KeyCode::Esc => {
+                                let closing = app
+                                    .selected_chat()
+                                    .map(|chat| chat.id.clone());
+
                                 app.close_chat();
+
+                                if let Some(chat_id) = closing {
+                                    let _ = chat_close(&mut bridge_stdin, &chat_id);
+                                }
+
                                 media_dirty = true;
                             }
 
@@ -2825,20 +2798,24 @@ fn main() -> io::Result<()> {
                         }
 
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if app.active_tab == Tab::Estados {
-                                app.move_status_selection(true);
-                                media_dirty = true;
-                            } else {
-                                app.move_selection(true);
-                            }
+                            app.move_selection(true);
                         }
 
                         KeyCode::Up | KeyCode::Char('k') => {
-                            if app.active_tab == Tab::Estados {
-                                app.move_status_selection(false);
-                                media_dirty = true;
-                            } else {
-                                app.move_selection(false);
+                            app.move_selection(false);
+                        }
+
+                        KeyCode::Char('u') | KeyCode::Char('U') => {
+                            if app.active_tab == Tab::Chats {
+                                if let Some(chat_id) = app.request_mark_unread() {
+                                    if let Err(error) =
+                                        mark_unread(&mut bridge_stdin, &chat_id)
+                                    {
+                                        app.send_status = format!(
+                                            "Error writing to bridge: {error}"
+                                        );
+                                    }
+                                }
                             }
                         }
 
@@ -2851,13 +2828,21 @@ fn main() -> io::Result<()> {
                         KeyCode::Enter => match app.active_tab {
                             Tab::Chats => {
                                 app.open_chat();
-                                media_dirty = true;
-                            }
-                            Tab::Estados => {
-                                if app.edition == Edition::Normal {
-                                    app.open_status();
-                                    media_dirty = true;
+
+                                if let Some(chat_id) = app
+                                    .selected_chat()
+                                    .map(|chat| chat.id.clone())
+                                {
+                                    if let Err(error) =
+                                        chat_open(&mut bridge_stdin, &chat_id)
+                                    {
+                                        app.send_status = format!(
+                                            "Error writing to bridge: {error}"
+                                        );
+                                    }
                                 }
+
+                                media_dirty = true;
                             }
                             Tab::Llamadas => {}
                         },

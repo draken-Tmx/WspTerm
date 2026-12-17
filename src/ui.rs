@@ -43,7 +43,6 @@ pub fn render(frame: &mut Frame, app: &App) {
         Screen::Home => render_home(frame, area, app),
         Screen::Conversation => render_conversation(frame, area, app),
         Screen::Linking => render_linking(frame, area, app),
-        Screen::Status => render_status(frame, area, app),
         Screen::Stickers => render_sticker_picker(frame, area, app),
     }
 
@@ -164,7 +163,7 @@ fn render_home(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .split(area);
 
-    render_header(frame, layout[0], area.width);
+    render_header(frame, layout[0], app, area.width);
     render_tabs(frame, layout[1], app, area.width);
     render_search(frame, layout[2], app);
     render_content(frame, layout[3], app);
@@ -213,7 +212,7 @@ fn render_linking(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .split(area);
 
-    render_header(frame, layout[0], area.width);
+    render_header(frame, layout[0], app, area.width);
 
     let instructions = Paragraph::new(vec![
         Line::from(Span::styled(
@@ -278,14 +277,14 @@ fn render_small_screen(frame: &mut Frame, area: Rect) {
     frame.render_widget(message, area);
 }
 
-fn render_header(frame: &mut Frame, area: Rect, width: u16) {
+fn render_header(frame: &mut Frame, area: Rect, app: &App, width: u16) {
     let subtitle = if width >= 55 {
         "  MESSAGING CLIENT"
     } else {
         ""
     };
-
-    let header = Paragraph::new(Line::from(vec![
+    let total_unread = app.total_unread();
+    let mut spans = vec![
         Span::styled(
             " Wsp",
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
@@ -298,7 +297,19 @@ fn render_header(frame: &mut Frame, area: Rect, width: u16) {
             subtitle,
             Style::default().fg(MUTED),
         ),
-    ]))
+    ];
+
+    if total_unread > 0 {
+        spans.push(Span::styled(
+            format!("  {} unread", total_unread),
+            Style::default()
+                .fg(Color::Rgb(20, 20, 20))
+                .bg(GREEN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let header = Paragraph::new(Line::from(spans))
     .style(Style::default().bg(PANEL))
     .block(
         Block::default()
@@ -313,14 +324,14 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &App, width: u16) {
     let labels: Vec<&str> = if app.edition == Edition::Lite {
         vec!["  Chats  "]
     } else if compact {
-        vec!["Chats", "Statuses", "Calls"]
+        vec!["Chats", "Calls"]
     } else {
-        vec!["  Chats  ", "  Statuses  ", "  Calls  "]
+        vec!["  Chats  ", "  Calls  "]
     };
     let tabs: Vec<Tab> = if app.edition == Edition::Lite {
         vec![Tab::Chats]
     } else {
-        vec![Tab::Chats, Tab::Estados, Tab::Llamadas]
+        vec![Tab::Chats, Tab::Llamadas]
     };
 
     let chunks = Layout::default()
@@ -423,17 +434,6 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
                 )
             }
         }
-        Tab::Estados => {
-            if !app.statuses.is_empty() {
-                render_status_list(frame, inner, app);
-                return;
-            }
-
-            (
-                "Statuses",
-                "Statuses will appear here.",
-            )
-        }
         Tab::Llamadas => (
             "Calls",
             "Your call history will appear here.",
@@ -461,19 +461,6 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
     .wrap(Wrap { trim: true });
 
     frame.render_widget(empty_state, centered[1]);
-}
-
-fn initials(name: &str) -> String {
-    let mut words = name.split_whitespace();
-
-    let first = words.next().and_then(|word| word.chars().next());
-    let second = words.next().and_then(|word| word.chars().next());
-
-    match (first, second) {
-        (Some(a), Some(b)) => format!("{}{}", a, b).to_uppercase(),
-        (Some(a), None) => a.to_uppercase().to_string(),
-        _ => "??".to_string(),
-    }
 }
 
 fn avatar_color(name: &str) -> Color {
@@ -584,17 +571,27 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
             .to_uppercase()
             .to_string();
 
+        let unread = chat.unread;
+        let badge_width = if unread > 0 {
+            format!(" {} ", unread).chars().count() + 2
+        } else {
+            0
+        };
         let name = truncate_text(
             &chat.name,
-            (area.width as usize).saturating_sub(20).max(1),
+            (area.width as usize)
+                .saturating_sub(20 + badge_width)
+                .max(1),
         );
 
         let preview = truncate_text(
             &preview,
-            (area.width as usize).saturating_sub(20).max(1),
+            (area.width as usize)
+                .saturating_sub(20 + badge_width)
+                .max(1),
         );
 
-        lines.push(Line::from(vec![
+        let mut row = vec![
             Span::styled("  ", Style::default().bg(background)),
             Span::styled(
                 format!(" {} ", initial),
@@ -610,17 +607,37 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
                     .bg(background)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("  {}", time),
-                Style::default().fg(MUTED).bg(background),
-            ),
-        ]));
+        ];
+
+        if unread > 0 {
+            row.push(Span::styled(
+                format!(" {} ", unread),
+                Style::default()
+                    .fg(Color::Rgb(20, 20, 20))
+                    .bg(GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        row.push(Span::styled(
+            format!("  {}", time),
+            Style::default().fg(MUTED).bg(background),
+        ));
+
+        lines.push(Line::from(row));
 
         lines.push(Line::from(vec![
             Span::styled("       ", Style::default().bg(background)),
             Span::styled(
                 preview,
-                Style::default().fg(MUTED).bg(background),
+                Style::default()
+                    .fg(if unread > 0 { TEXT } else { MUTED })
+                    .bg(background)
+                    .add_modifier(if unread > 0 {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
         ]));
 
@@ -642,186 +659,6 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().bg(PANEL));
 
     frame.render_widget(list, area);
-}
-
-fn render_status_list(frame: &mut Frame, area: Rect, app: &App) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    let mut lines = Vec::new();
-
-    for (index, status) in app.statuses.iter().enumerate() {
-        let selected = index == app.selected_status;
-        let background = if selected { PANEL_LIGHT } else { BACKGROUND };
-
-        let avatar = initials(&status.sender_name);
-        let max_name_width =
-            (area.width as usize).saturating_sub(avatar.len() + 8);
-
-        let name = truncate_text(&status.sender_name, max_name_width.max(1));
-        let preview = truncate_text(
-            &status.text.replace('\n', " "),
-            (area.width as usize).saturating_sub(8).max(1),
-        );
-
-        lines.push(Line::from(vec![
-            Span::styled(
-                if selected { "▌ " } else { "  " },
-                Style::default().fg(GREEN).bg(background),
-            ),
-            Span::styled(
-                format!("[{}]", avatar),
-                Style::default()
-                    .fg(GREEN)
-                    .bg(background)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default().bg(background)),
-            Span::styled(
-                name,
-                Style::default()
-                    .fg(if selected { GREEN } else { TEXT })
-                    .bg(background)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {}", relative_time(status.timestamp)),
-                Style::default().fg(MUTED).bg(background),
-            ),
-        ]));
-
-        lines.push(Line::from(vec![
-            Span::styled("    ", Style::default().bg(background)),
-            Span::styled(
-                preview,
-                Style::default()
-                    .fg(if selected { TEXT } else { MUTED })
-                    .bg(background),
-            ),
-        ]));
-
-        lines.push(Line::from(Span::styled(
-            "  ─────────────────────────────────────────────",
-            Style::default().fg(BORDER).bg(BACKGROUND),
-        )));
-    }
-
-    let visible_height = area.height as usize;
-    let selected_line = app.selected_status.saturating_mul(3);
-
-    let scroll = selected_line
-        .saturating_sub(visible_height.saturating_sub(3))
-        .min(u16::MAX as usize) as u16;
-
-    let list = Paragraph::new(lines)
-        .scroll((scroll, 0))
-        .style(Style::default().bg(BACKGROUND));
-
-    frame.render_widget(list, area);
-}
-
-fn render_status(frame: &mut Frame, area: Rect, app: &App) {
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(area);
-
-    let name = app
-        .selected_status()
-        .map(|status| status.sender_name.as_str())
-        .unwrap_or("Status");
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " ‹ ",
-            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("Status from {}", name),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-        ),
-    ]))
-    .style(Style::default().bg(PANEL))
-    .block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(BORDER)),
-    );
-
-    frame.render_widget(header, layout[0]);
-
-    if let Some(status) = app.selected_status() {
-        let inner = Rect {
-            x: layout[1].x.saturating_add(2),
-            y: layout[1].y,
-            width: layout[1].width.saturating_sub(4),
-            height: layout[1].height,
-        };
-
-        if let Some(protocol) = app.media_protocol(&status.id) {
-            let size = protocol.area();
-            let target = Rect {
-                x: inner.x + inner.width.saturating_sub(size.width) / 2,
-                y: inner.y + inner.height.saturating_sub(size.height) / 2,
-                width: size.width.min(inner.width),
-                height: size.height.min(inner.height),
-            };
-
-            frame.render_widget(StickerWidget::new(protocol), target);
-        } else {
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    status.sender_name.clone(),
-                    Style::default()
-                        .fg(GREEN)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    relative_time(status.timestamp),
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(""),
-            ];
-
-            if let Some(image) = app.stickers.get(&status.id) {
-                lines.extend(sticker_lines(image, PANEL_LIGHT));
-            } else {
-                for line in status.text.split('\n') {
-                    lines.push(Line::from(Span::styled(
-                        line.to_string(),
-                        Style::default().fg(TEXT),
-                    )));
-                }
-            }
-
-            let content = Paragraph::new(lines)
-                .style(Style::default().bg(PANEL_LIGHT))
-                .wrap(Wrap { trim: false })
-                .scroll((
-                    app.status_scroll.min(u16::MAX as usize) as u16,
-                    0,
-                ))
-                .block(
-                    Block::default()
-                        .style(Style::default().bg(PANEL_LIGHT))
-                        .padding(Padding::new(1, 1, 1, 1)),
-                );
-
-            frame.render_widget(content, inner);
-        }
-    }
-
-    let footer =
-        Paragraph::new(" ESC back | ←→ change status | ↑↓ scroll ")
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(MUTED).bg(PANEL));
-
-    frame.render_widget(footer, layout[2]);
 }
 
 fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
@@ -1813,10 +1650,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         " ENTER confirm | ESC cancel ".to_string()
     } else if !app.send_status.is_empty() {
         format!(" {} ", app.send_status)
-    } else if app.active_tab == Tab::Estados {
-        " ↑↓ select | ENTER view | / search contacts | Q quit ".to_string()
     } else {
-        " ↑↓ select | ENTER open | DEL/BACKSPACE delete | / search | Q quit | E alias "
+        " ↑↓ select | ENTER open | U unread | DEL/BACKSPACE delete | / search | Q quit | E alias "
             .to_string()
     };
 

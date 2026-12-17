@@ -60,6 +60,7 @@ let saveQueue = Promise.resolve();
 let reconnectTimer = null;
 let isStarting = false;
 let connectedSocket = null;
+let activeChatId = null;
 
 function log(message) {
     process.stderr.write(`[WspTerm Sync] ${message}\n`);
@@ -82,6 +83,27 @@ function emit(type, data) {
     }
 }
 
+function normalizeUnreadCount(value) {
+    const count = Number(value);
+
+    if (!Number.isFinite(count)) return 0;
+
+    if (count < 0) return 1;
+
+    return Math.floor(count);
+}
+
+function normalizeChat(chat) {
+    if (!chat) return chat;
+
+    if (chat.unreadCount === undefined) return chat;
+
+    return {
+        ...chat,
+        unreadCount: normalizeUnreadCount(chat.unreadCount),
+    };
+}
+
 function mergeItems(target, items) {
     if (!Array.isArray(items)) return;
 
@@ -95,6 +117,48 @@ function mergeItems(target, items) {
             ...item,
         });
     }
+}
+
+function mergeChats(items) {
+    if (!Array.isArray(items)) return;
+
+    mergeItems(chats, items.map(normalizeChat));
+}
+
+function chatAliasesFor(chatId) {
+    const chat = chats.get(findChatKey(chatId));
+    const aliases = new Set([chatId]);
+
+    for (const value of [chat?.id, chat?.pnJid, chat?.lid]) {
+        if (typeof value === "string" && value) {
+            aliases.add(value);
+        }
+    }
+
+    return aliases;
+}
+
+function findChatKey(chatId) {
+    if (chats.has(chatId)) return chatId;
+
+    for (const [key, chat] of chats) {
+        if (
+            chat?.id === chatId
+            || chat?.pnJid === chatId
+            || chat?.lid === chatId
+        ) {
+            return key;
+        }
+    }
+
+    return chatId;
+}
+
+function sameChat(left, right) {
+    if (!left || !right) return false;
+    if (left === right) return true;
+
+    return chatAliasesFor(left).has(right) || chatAliasesFor(right).has(left);
 }
 
 function messageKey(message) {
@@ -980,7 +1044,7 @@ async function loadSnapshot() {
 
         const snapshot = JSON.parse(contents);
 
-        mergeItems(chats, snapshot.chats);
+        mergeChats(snapshot.chats);
         mergeItems(contacts, snapshot.contacts);
         mergeMessages(snapshot.messages);
 
@@ -1327,6 +1391,170 @@ async function handleMediaRequest(command) {
     }
 }
 
+function chatMessagesFor(chatId) {
+    const list = [];
+    const aliases = chatAliasesFor(chatId);
+
+    for (const message of messages.values()) {
+        if (!aliases.has(message?.key?.remoteJid)) {
+            continue;
+        }
+
+        if (!message.key.id) {
+            continue;
+        }
+
+        list.push(message);
+    }
+
+    list.sort((a, b) => {
+        const left = Number(a.messageTimestamp ?? 0);
+        const right = Number(b.messageTimestamp ?? 0);
+        return left - right;
+    });
+
+    return list;
+}
+
+function latestMessageFor(chatId) {
+    const list = chatMessagesFor(chatId);
+    return list.length ? list[list.length - 1] : null;
+}
+
+function setChatUnread(chatId, count) {
+    const key = findChatKey(chatId);
+    const existing = chats.get(key) ?? { id: chatId };
+    const updated = {
+        ...existing,
+        unreadCount: normalizeUnreadCount(count),
+    };
+
+    chats.set(key, updated);
+
+    return updated;
+}
+
+async function markChatRead(chatId, extraMessages = []) {
+    if (!connectedSocket) {
+        emit("read.result", {
+            ok: false,
+            chatId,
+            error: "WhatsApp is not connected yet.",
+        });
+        return;
+    }
+
+    const list = chatMessagesFor(chatId);
+    const incoming = list.filter(message => !message.key.fromMe);
+    const latest = latestMessageFor(chatId);
+
+    for (const message of extraMessages) {
+        if (
+            message?.key?.remoteJid === chatId
+            && message?.key?.id
+            && !message.key.fromMe
+        ) {
+            incoming.push(message);
+        }
+    }
+
+    const keys = [];
+    const seen = new Set();
+
+    for (const message of incoming.slice(-100)) {
+        const id = message.key.id;
+
+        if (!id || seen.has(id)) continue;
+
+        seen.add(id);
+        keys.push(message.key);
+    }
+
+    try {
+        if (keys.length) {
+            await connectedSocket.readMessages(keys);
+        }
+
+        if (latest) {
+            await connectedSocket.chatModify(
+                {
+                    markRead: true,
+                    lastMessages: [latest],
+                },
+                chatId
+            );
+        }
+
+        const updated = setChatUnread(chatId, 0);
+        emit("chats.update", [updated]);
+        emit("read.result", { ok: true, chatId });
+        await saveSnapshot();
+    } catch (error) {
+        log(`Error marking chat as read ${chatId}: ${error.message}`);
+        emit("read.result", {
+            ok: false,
+            chatId,
+            error: error.message,
+        });
+    }
+}
+
+async function markChatUnread(chatId) {
+    if (!connectedSocket) {
+        emit("read.result", {
+            ok: false,
+            chatId,
+            error: "WhatsApp is not connected yet.",
+        });
+        return;
+    }
+
+    const latest = latestMessageFor(chatId);
+
+    try {
+        if (latest) {
+            await connectedSocket.chatModify(
+                {
+                    markRead: false,
+                    lastMessages: [latest],
+                },
+                chatId
+            );
+        }
+
+        const updated = setChatUnread(chatId, 1);
+        emit("chats.update", [updated]);
+        emit("read.result", { ok: true, chatId });
+        await saveSnapshot();
+    } catch (error) {
+        log(`Error marking chat as unread ${chatId}: ${error.message}`);
+        emit("read.result", {
+            ok: false,
+            chatId,
+            error: error.message,
+        });
+    }
+}
+
+async function handleChatOpen(command) {
+    const chatId = command.data?.chatId;
+
+    if (typeof chatId !== "string" || !chatId.trim()) {
+        return;
+    }
+
+    activeChatId = chatId;
+    await markChatRead(chatId);
+}
+
+function handleChatClose(command) {
+    const chatId = command.data?.chatId;
+
+    if (!chatId || activeChatId === chatId) {
+        activeChatId = null;
+    }
+}
+
 async function handleCommand(command) {
     if (command?.type === "deleteChat") {
         await handleDeleteChat(command);
@@ -1345,6 +1573,26 @@ async function handleCommand(command) {
 
     if (command?.type === "media.request") {
         await handleMediaRequest(command);
+        return;
+    }
+
+    if (command?.type === "chat.open") {
+        await handleChatOpen(command);
+        return;
+    }
+
+    if (command?.type === "chat.close") {
+        handleChatClose(command);
+        return;
+    }
+
+    if (command?.type === "markUnread") {
+        const chatId = command.data?.chatId;
+
+        if (typeof chatId === "string" && chatId.trim()) {
+            await markChatUnread(chatId);
+        }
+
         return;
     }
 
@@ -1492,7 +1740,7 @@ async function start() {
         sock.ev.on("messaging-history.set", async history => {
             printHistoryDiagnostics(history);
 
-            mergeItems(chats, history.chats);
+            mergeChats(history.chats);
             mergeItems(contacts, history.contacts);
             mergeMessages(history.messages);
 
@@ -1523,6 +1771,12 @@ async function start() {
                 emit("connection", {
                     status: "connected",
                 });
+
+                if (activeChatId) {
+                    markChatRead(activeChatId).catch(error => {
+                        log(`Error marking active chat as read: ${error.message}`);
+                    });
+                }
             }
 
             if (connection === "close") {
@@ -1578,6 +1832,45 @@ async function start() {
                 type: event.type ?? "unknown",
             });
 
+            if (event.type === "notify") {
+                const unreadUpdates = [];
+
+                for (const message of received) {
+                    const chatId = message?.key?.remoteJid;
+
+                    if (!chatId || message?.key?.fromMe) {
+                        continue;
+                    }
+
+                    if (
+                        chatId === "status@broadcast"
+                        || chatId.endsWith("@newsletter")
+                        || chatId.endsWith("@broadcast")
+                    ) {
+                        continue;
+                    }
+
+                    if (sameChat(chatId, activeChatId)) {
+                        markChatRead(chatId, [message]).catch(error => {
+                            log(`Error marking active chat as read: ${error.message}`);
+                        });
+                        continue;
+                    }
+
+                    const existing = chats.get(findChatKey(chatId)) ?? { id: chatId };
+                    const updated = setChatUnread(
+                        chatId,
+                        normalizeUnreadCount(existing.unreadCount) + 1
+                    );
+
+                    unreadUpdates.push(updated);
+                }
+
+                if (unreadUpdates.length) {
+                    emit("chats.update", unreadUpdates);
+                }
+            }
+
             for (const message of received) {
                 processRecentStickerBootstrap(sock, message).catch(error => {
                     log(`Error processing recent stickers: ${error.message}`);
@@ -1596,14 +1889,14 @@ async function start() {
         });
 
         sock.ev.on("chats.upsert", async items => {
-            mergeItems(chats, items);
-            emit("chats.upsert", items);
+            mergeChats(items);
+            emit("chats.upsert", items.map(normalizeChat));
             await saveSnapshot();
         });
 
         sock.ev.on("chats.update", async items => {
-            mergeItems(chats, items);
-            emit("chats.update", items);
+            mergeChats(items);
+            emit("chats.update", items.map(normalizeChat));
             await saveSnapshot();
         });
 

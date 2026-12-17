@@ -283,16 +283,25 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.active_tab == Tab::Chats && !app.chats.is_empty() {
-        render_chat_list(frame, inner, app);
-        return;
-    }
-
     let (title, description) = match app.active_tab {
-        Tab::Chats => (
-            "No hay conversaciones",
-            "Cuando conectemos WhatsApp, tus chats aparecerán acá.",
-        ),
+        Tab::Chats => {
+            if !app.visible_chat_indices().is_empty() {
+                render_chat_list(frame, inner, app);
+                return;
+            }
+
+            if !app.search_query.trim().is_empty() {
+                (
+                    "Sin resultados",
+                    "No se encontraron chats ni contactos con esa búsqueda.",
+                )
+            } else {
+                (
+                    "No hay conversaciones",
+                    "Cuando conectemos WhatsApp, tus chats aparecerán acá.",
+                )
+            }
+        }
         Tab::Estados => (
             "Estados",
             "Los estados disponibles aparecerán acá.",
@@ -407,10 +416,15 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let visible = app.visible_chat_indices();
     let mut lines = Vec::new();
 
-    for (index, chat) in app.chats.iter().enumerate() {
-        let selected = index == app.selected_index;
+    for (position, chat_index) in visible.iter().enumerate() {
+        let Some(chat) = app.chats.get(*chat_index) else {
+            continue;
+        };
+
+        let selected = position == app.selected_index;
         let background = if selected { PANEL_LIGHT } else { BACKGROUND };
 
         let (preview, time) = chat_preview(app, &chat.id);

@@ -118,12 +118,14 @@ impl App {
     }
 
     pub fn open_chat(&mut self) {
-        if self.chats.is_empty() {
+        let visible = self.visible_chat_indices();
+
+        if visible.is_empty() {
             return;
         }
 
-        self.selected_index = self.selected_index.min(self.chats.len() - 1);
-        self.selected_chat = Some(self.selected_index);
+        self.selected_index = self.selected_index.min(visible.len() - 1);
+        self.selected_chat = Some(visible[self.selected_index]);
         self.screen = Screen::Conversation;
         self.message_input.clear();
         self.send_status.clear();
@@ -131,6 +133,14 @@ impl App {
     }
 
     pub fn close_chat(&mut self) {
+        if let Some(chat_index) = self.selected_chat {
+            self.selected_index = self
+                .visible_chat_indices()
+                .iter()
+                .position(|index| *index == chat_index)
+                .unwrap_or(0);
+        }
+
         self.screen = Screen::Home;
         self.selected_chat = None;
         self.message_input.clear();
@@ -156,6 +166,38 @@ impl App {
         self.conversation_scroll = 0;
     }
 
+    pub fn visible_chat_indices(&self) -> Vec<usize> {
+        let query = self.search_query.trim().to_lowercase();
+
+        if query.is_empty() {
+            return self
+                .chats
+                .iter()
+                .enumerate()
+                .filter(|(_, chat)| {
+                    self.messages
+                        .get(&chat.id)
+                        .is_some_and(|messages| !messages.is_empty())
+                })
+                .map(|(index, _)| index)
+                .collect();
+        }
+
+        self.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, chat)| {
+                chat.name.to_lowercase().contains(&query)
+                    || chat.id.to_lowercase().contains(&query)
+                    || chat
+                        .pn_jid
+                        .as_deref()
+                        .is_some_and(|jid| jid.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     pub fn selected_chat(&self) -> Option<&Chat> {
         self.selected_chat.and_then(|index| self.chats.get(index))
     }
@@ -172,15 +214,23 @@ impl App {
     }
 
     pub fn move_selection(&mut self, down: bool) {
-        if self.chats.is_empty() {
+        let total = self.visible_chat_indices().len();
+
+        if total == 0 {
+            self.selected_index = 0;
+            return;
+        }
+
+        if self.selected_index >= total {
+            self.selected_index = total - 1;
             return;
         }
 
         if down {
-            self.selected_index = (self.selected_index + 1) % self.chats.len();
+            self.selected_index = (self.selected_index + 1) % total;
         } else {
             self.selected_index = if self.selected_index == 0 {
-                self.chats.len() - 1
+                total - 1
             } else {
                 self.selected_index - 1
             };
@@ -515,7 +565,13 @@ impl App {
                         .map(str::to_string)
                 });
 
-            if let Some(existing) = self.chats.iter_mut().find(|chat| chat.id == id) {
+            let chat_aliases = aliases_for(id, pn_jid.as_deref());
+
+            if let Some(existing) = self.chats.iter_mut().find(|chat| {
+                aliases_for(&chat.id, chat.pn_jid.as_deref())
+                    .iter()
+                    .any(|alias| chat_aliases.contains(alias))
+            }) {
                 if pn_jid.is_some() {
                     existing.pn_jid = pn_jid;
                 }
@@ -584,13 +640,13 @@ impl App {
                     }
                 });
 
-            if let Some(number) = number {
-                let normalized_number = normalize_jid(number);
+            let normalized_number = number.map(normalize_jid);
 
+            if let Some(number) = &normalized_number {
                 for alias in &aliases {
                     self.contact_numbers.insert(
                         alias.clone(),
-                        normalized_number.clone(),
+                        number.clone(),
                     );
                 }
             }
@@ -604,9 +660,37 @@ impl App {
                         .map(str::to_string)
                 });
 
-            if let Some(name) = name {
+            if let Some(name) = &name {
                 for alias in &aliases {
                     self.contact_names.insert(alias.clone(), name.clone());
+                }
+            }
+
+            let exists = self.chats.iter().any(|chat| {
+                aliases_for(&chat.id, chat.pn_jid.as_deref())
+                    .iter()
+                    .any(|alias| aliases.contains(alias))
+            });
+
+            if !exists {
+                let chat_id = lid
+                    .map(normalize_jid)
+                    .unwrap_or_else(|| normalize_jid(id));
+
+                if !chat_id.is_empty() {
+                    let pn_jid = normalized_number.clone();
+                    let resolved_name = self.resolve_name(
+                        &chat_id,
+                        pn_jid.as_deref(),
+                        name.as_deref(),
+                    );
+
+                    self.chats.push(Chat {
+                        id: chat_id,
+                        name: resolved_name,
+                        pn_jid,
+                        explicit_name: name,
+                    });
                 }
             }
         }
@@ -638,12 +722,14 @@ impl App {
     }
 
     fn sort_chats(&mut self) {
-        let selected_id = self.selected_chat()
-            .map(|chat| chat.id.clone())
-            .or_else(|| {
-                self.chats.get(self.selected_index)
-                    .map(|chat| chat.id.clone())
-            });
+        let selected_id = if self.screen == Screen::Conversation {
+            self.selected_chat().map(|chat| chat.id.clone())
+        } else {
+            self.visible_chat_indices()
+                .get(self.selected_index)
+                .and_then(|index| self.chats.get(*index))
+                .map(|chat| chat.id.clone())
+        };
 
         self.chats.sort_by(|a, b| {
             a.name.to_lowercase().cmp(&b.name.to_lowercase())
@@ -651,21 +737,32 @@ impl App {
 
         if let Some(id) = selected_id {
             if let Some(index) = self.chats.iter().position(|chat| chat.id == id) {
-                self.selected_index = index;
-
                 if self.screen == Screen::Conversation {
                     self.selected_chat = Some(index);
+                }
+
+                if let Some(position) = self
+                    .visible_chat_indices()
+                    .iter()
+                    .position(|visible| *visible == index)
+                {
+                    self.selected_index = position;
                 }
 
                 return;
             }
         }
 
-        if !self.chats.is_empty() {
-            self.selected_index = self.selected_index.min(self.chats.len() - 1);
+        let total = self.visible_chat_indices().len();
+
+        if total > 0 {
+            self.selected_index = self.selected_index.min(total - 1);
         } else {
             self.selected_index = 0;
-            self.selected_chat = None;
+
+            if self.screen != Screen::Conversation {
+                self.selected_chat = None;
+            }
         }
     }
 }
@@ -946,6 +1043,7 @@ fn main() -> io::Result<()> {
                             KeyCode::Esc => {
                                 app.search_active = false;
                                 app.search_query.clear();
+                                app.selected_index = 0;
                             }
 
                             KeyCode::Enter => {
@@ -954,6 +1052,7 @@ fn main() -> io::Result<()> {
 
                             KeyCode::Backspace => {
                                 app.search_query.pop();
+                                app.selected_index = 0;
                             }
 
                             KeyCode::Char(c)
@@ -961,6 +1060,7 @@ fn main() -> io::Result<()> {
                                     && !key.modifiers.contains(KeyModifiers::ALT) =>
                             {
                                 app.search_query.push(c);
+                                app.selected_index = 0;
                             }
 
                             _ => {}
@@ -1080,11 +1180,13 @@ fn main() -> io::Result<()> {
 
                         KeyCode::Esc => {
                             app.search_query.clear();
+                            app.selected_index = 0;
                         }
 
                         KeyCode::Char('/') => {
                             app.search_active = true;
                             app.search_query.clear();
+                            app.selected_index = 0;
                         }
 
                         KeyCode::Down | KeyCode::Char('j') => {

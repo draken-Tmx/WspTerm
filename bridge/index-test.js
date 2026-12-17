@@ -20,6 +20,7 @@ import readline from "node:readline";
 
 const AUTH_DIR = "./auth-data";
 const DATA_DIR = "./data";
+const IS_LITE = process.env.WSPTERM_LITE === "1";
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const SNAPSHOT_FILE = path.join(DATA_DIR, "snapshot.json");
 const STICKER_FAVORITES_FILE = path.join(DATA_DIR, "stickers.json");
@@ -158,6 +159,8 @@ function isStickerMessage(message) {
 }
 
 function emitMediaReady(message, id) {
+    if (IS_LITE) return;
+
     if (!message?.key?.id || announcedMedia.has(id)) {
         return;
     }
@@ -380,6 +383,7 @@ function normalizeStickerMedia(sticker) {
 }
 
 async function downloadStickerContent(sock, sticker, id, target) {
+    if (IS_LITE) return;
     if (await fileExists(target)) {
         return true;
     }
@@ -619,6 +623,7 @@ async function requestRecentStickers(sock) {
 }
 
 async function refreshFavoriteStickers(sock) {
+    if (IS_LITE) return;
     if (!sock || favoritesRefreshing) {
         return;
     }
@@ -784,9 +789,11 @@ async function refreshFavoriteStickers(sock) {
     } finally {
         favoritesRefreshing = false;
     }
+
 }
 
 async function saveStickerMedia(sock, message) {
+    if (IS_LITE) return; 
     const sticker = normalizeStickerMedia(
         unwrapMessage(message?.message)?.stickerMessage
     );
@@ -1132,18 +1139,17 @@ async function handleCommand(command) {
     }
 
     if (command?.type === "stickers.request") {
-        emitStickersList().catch(error => {
-            log(`Error listando stickers: ${error.message}`);
-        });
+      if (IS_LITE) return;
 
-        refreshFavoriteStickers(connectedSocket)
-            .then(() => emitStickersList())
-            .catch(error => {
-                log(`Error actualizando favoritos: ${error.message}`);
-            });
+      emitStickersList().catch(error => {
+          log(`Error listando stickers: ${error.message}`);
+      });
 
-        requestRecentStickers(connectedSocket);
-        return;
+      refreshFavoriteStickers(connectedSocket)
+          .then(() => emitStickersList())
+          .catch(error => {
+              log(`Error actualizando favoritos: ${error.message}`);
+          });
     }
 
     if (command?.type !== "send") {

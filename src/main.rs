@@ -1,7 +1,7 @@
 
 mod stickers;
 mod ui;
-
+use ratatui::layout::Rect;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -28,7 +28,7 @@ use crossterm::{
     },
 };
 
-use ratatui::{backend::CrosstermBackend, layout::Size, Terminal};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, Resize};
@@ -44,6 +44,12 @@ pub enum Tab {
     Chats,
     Estados,
     Llamadas,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edition {
+    Normal,
+    Lite,
 }
 
 impl Tab {
@@ -63,7 +69,6 @@ impl Tab {
         }
     }
 }
-
 #[derive(Clone)]
 pub struct Chat {
     pub id: String,
@@ -112,6 +117,7 @@ pub enum Screen {
 }
 
 pub struct App {
+    pub edition: Edition,
     pub active_tab: Tab,
     pub screen: Screen,
     pub chats: Vec<Chat>,
@@ -140,11 +146,16 @@ pub struct App {
     contact_names: HashMap<String, String>,
     contact_numbers: HashMap<String, String>,
     chat_aliases: HashMap<String, String>,
+    display_names: HashMap<String, String>,
+    pub editing_display_name: bool,
+    pub display_name_input: String,
+    editing_chat_id: Option<String>,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(edition:Edition) -> Self {
         Self {
+            edition,
             active_tab: Tab::Chats,
             screen: Screen::Home,
             chats: Vec::new(),
@@ -173,9 +184,117 @@ impl App {
             contact_names: HashMap::new(),
             contact_numbers: HashMap::new(),
             chat_aliases: HashMap::new(),
+            display_names: HashMap::new(),
+            editing_display_name: false,
+            display_name_input: String::new(),
+            editing_chat_id: None,
+        }
+    }
+    fn display_names_path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("wspterm")
+                .join("aliases.json"),
+        )
+    }
+
+    pub fn load_display_names(&mut self) {
+        let Some(path) = Self::display_names_path() else {
+            return;
+        };
+
+        let Ok(contents) = fs::read_to_string(path) else {
+            return;
+        };
+
+        if let Ok(names) = serde_json::from_str::<HashMap<String, String>>(&contents) {
+            self.display_names = names;
         }
     }
 
+    fn save_display_names(&self) -> io::Result<()> {
+        let path = Self::display_names_path()
+            .ok_or_else(|| io::Error::other("No se encontró HOME"))?;
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Ruta de configuración inválida"))?;
+
+        fs::create_dir_all(parent)?;
+
+        let contents = serde_json::to_string_pretty(&self.display_names)
+            .map_err(io::Error::other)?;
+
+        fs::write(path, contents)
+    }
+
+    pub fn start_edit_display_name(&mut self) {
+        let visible = self.visible_chat_indices();
+
+        let Some(&chat_index) = visible.get(self.selected_index) else {
+            return;
+        };
+
+        let Some(chat) = self.chats.get(chat_index) else {
+            return;
+        };
+
+        let chat_id = chat.id.clone();
+        let original_name = chat.name.clone();
+
+        self.display_name_input = self
+            .display_names
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or(original_name);
+
+        self.editing_chat_id = Some(chat_id);
+        self.editing_display_name = true;
+    }
+
+    pub fn cancel_edit_display_name(&mut self) {
+        self.editing_display_name = false;
+        self.display_name_input.clear();
+        self.editing_chat_id = None;
+    }
+
+    pub fn confirm_edit_display_name(&mut self) {
+        let Some(chat_id) = self.editing_chat_id.take() else {
+            self.cancel_edit_display_name();
+            return;
+        };
+
+        let name = self.display_name_input.trim().to_string();
+
+        if name.is_empty() {
+            self.display_names.remove(&chat_id);
+        } else {
+            self.display_names.insert(chat_id.clone(), name);
+        }
+
+        self.editing_display_name = false;
+        self.display_name_input.clear();
+
+        self.refresh_chat_names();
+
+        let visible = self.visible_chat_indices();
+
+        if let Some(index) = visible.iter().position(|&chat_index| {
+            self.chats
+                .get(chat_index)
+                .is_some_and(|chat| chat.id == chat_id)
+        }) {
+            self.selected_index = index;
+        }
+
+        if let Err(error) = self.save_display_names() {
+            self.send_status = format!("Error guardando alias: {error}");
+        } else {
+            self.send_status = "Nombre personalizado guardado".to_string();
+        }
+    }
     pub fn open_chat(&mut self) {
         let visible = self.visible_chat_indices();
 
@@ -314,6 +433,9 @@ impl App {
     }
 
     pub fn set_image_picker(&mut self, picker: Picker) {
+        if self.edition == Edition::Lite {
+            return;
+        }
         let uses_protocol = !matches!(picker.protocol_type(), ProtocolType::Halfblocks);
 
         self.image_picker = Some(picker);
@@ -348,6 +470,10 @@ impl App {
     }
 
     pub fn open_sticker_picker(&mut self) {
+        if self.edition == Edition::Lite {
+            return;
+        }
+
         self.sticker_library.clear();
         self.selected_sticker = 0;
         self.sticker_loading = true;
@@ -429,7 +555,7 @@ impl App {
                 if let Some(image) = stickers::load_sticker_image(&path) {
                     if let Ok(protocol) = picker.new_protocol(
                         image,
-                        Size::new(STICKER_PREVIEW_COLS, STICKER_PREVIEW_ROWS),
+                        Rect::new(0,0,STICKER_PREVIEW_COLS, STICKER_PREVIEW_ROWS),
                         Resize::Scale(Some(FilterType::Triangle)),
                     ) {
                         preview.protocol = Some(protocol);
@@ -490,6 +616,8 @@ impl App {
         if self.pending_delete.as_deref() == Some(chat_id) {
             self.pending_delete = None;
         }
+        self.display_names.remove(chat_id);
+        let _ = self.save_display_names();
 
         self.messages.remove(chat_id);
         self.chats.retain(|chat| chat.id != chat_id);
@@ -583,12 +711,17 @@ impl App {
             }
 
             "media.ready" => {
-                if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    self.load_sticker(id);
+                if self.edition == Edition::Normal {
+                    if let Some(id) = data.get("id").and_then(Value::as_str) {
+                        self.load_sticker(id);
+                    }
                 }
             }
 
             "stickers.list" => {
+                if self.edition == Edition::Lite{
+                    return;
+                }
                 let Some(stickers) = data.get("stickers").and_then(Value::as_array) else {
                     return;
                 };
@@ -864,7 +997,9 @@ impl App {
                 status,
             };
 
-            if message.text.starts_with("[Sticker") {
+            if self.edition == Edition::Normal
+                && message.text.starts_with("[Sticker")
+            {
                 self.load_sticker(&message.id);
             }
 
@@ -895,6 +1030,9 @@ impl App {
     }
 
     fn load_sticker(&mut self, id: &str) {
+        if self.edition == Edition::Lite {
+            return;
+        }
         if id.is_empty()
             || self.stickers.contains_key(id)
             || self.sticker_protocols.contains_key(id)
@@ -909,7 +1047,7 @@ impl App {
                 if let Some(image) = stickers::load_sticker_image(&path) {
                     if let Ok(protocol) = picker.new_protocol(
                         image,
-                        Size::new(STICKER_IMAGE_COLS, STICKER_IMAGE_ROWS),
+                        Rect::new(0,0,STICKER_IMAGE_COLS, STICKER_IMAGE_ROWS),
                         Resize::Scale(Some(FilterType::Lanczos3)),
                     ) {
                         self.sticker_protocols.insert(id.to_string(), protocol);
@@ -1152,11 +1290,17 @@ impl App {
         let resolved: Vec<(String, String)> = self.chats
             .iter()
             .map(|chat| {
-                let name = self.resolve_name(
+                let original_name = self.resolve_name(
                     &chat.id,
                     chat.pn_jid.as_deref(),
                     chat.explicit_name.as_deref(),
                 );
+
+                let name = self
+                    .display_names
+                    .get(&chat.id)
+                    .cloned()
+                    .unwrap_or(original_name);
 
                 (chat.id.clone(), name)
             })
@@ -1168,25 +1312,7 @@ impl App {
             }
         }
 
-        let status_names: Vec<String> = self
-            .statuses
-            .iter()
-            .map(|status| {
-                if status.sender_id == "me" {
-                    "Yo".to_string()
-                } else {
-                    self.resolve_name(&status.sender_id, None, None)
-                }
-            })
-            .collect();
-
-        for (status, name) in self.statuses.iter_mut().zip(status_names) {
-            status.sender_name = name;
-        }
-
-        self.sort_chats();
     }
-
     fn ingest_status(&mut self, key: &Value, value: &Value) {
         let Some(message) = value.get("message") else {
             return;
@@ -1275,56 +1401,8 @@ impl App {
             self.selected_status =
                 self.selected_status.min(self.statuses.len() - 1);
         }
-    }
+    
 
-    fn sort_chats(&mut self) {
-        let in_chat = matches!(
-            self.screen,
-            Screen::Conversation | Screen::Stickers
-        );
-
-        let selected_id = if in_chat {
-            self.selected_chat().map(|chat| chat.id.clone())
-        } else {
-            self.visible_chat_indices()
-                .get(self.selected_index)
-                .and_then(|index| self.chats.get(*index))
-                .map(|chat| chat.id.clone())
-        };
-
-        self.chats.sort_by(|a, b| {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        });
-
-        if let Some(id) = selected_id {
-            if let Some(index) = self.chats.iter().position(|chat| chat.id == id) {
-                if in_chat {
-                    self.selected_chat = Some(index);
-                }
-
-                if let Some(position) = self
-                    .visible_chat_indices()
-                    .iter()
-                    .position(|visible| *visible == index)
-                {
-                    self.selected_index = position;
-                }
-
-                return;
-            }
-        }
-
-        let total = self.visible_chat_indices().len();
-
-        if total > 0 {
-            self.selected_index = self.selected_index.min(total - 1);
-        } else {
-            self.selected_index = 0;
-
-            if !in_chat {
-                self.selected_chat = None;
-            }
-        }
     }
 }
 
@@ -1531,7 +1609,7 @@ fn load_snapshot(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
-fn start_bridge() -> io::Result<(Child, Receiver<Value>, ChildStdin)> {
+fn start_bridge(edition: Edition) -> io::Result<(Child, Receiver<Value>, ChildStdin)> {
     fs::create_dir_all("bridge/data")?;
 
     let log_file = fs::OpenOptions::new()
@@ -1542,6 +1620,10 @@ fn start_bridge() -> io::Result<(Child, Receiver<Value>, ChildStdin)> {
     let mut child = Command::new("node")
         .arg("index-test.js")
         .current_dir("bridge")
+        .env(
+            "WSPTERM_LITE",
+            if edition == Edition::Lite { "1" } else { "0" },
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log_file))
@@ -1652,11 +1734,102 @@ fn send_sticker(
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let mut app = App::new();
-    load_snapshot(&mut app)?;
 
-    let (mut bridge, bridge_rx, mut bridge_stdin) = start_bridge()?;
+
+fn select_edition() -> io::Result<Option<Edition>> {
+    let mut stdout = io::stdout();
+    let mut selected = 0usize;
+
+    enable_raw_mode()?;
+
+    let result = (|| -> io::Result<Option<Edition>> {
+        loop {
+            write!(stdout, "\x1b[2J\x1b[H")?;
+
+            write!(stdout, "WspTerm\r\n")?;
+            write!(stdout, "--------------------\r\n")?;
+            write!(stdout, "Seleccioná una edición:\r\n\r\n")?;
+
+            if selected == 0 {
+                write!(stdout, "  > WspTerm Normal\r\n")?;
+            } else {
+                write!(stdout, "    WspTerm Normal\r\n")?;
+            }
+
+            write!(stdout, "    Stickers y multimedia\r\n\r\n")?;
+
+            if selected == 1 {
+                write!(stdout, "  > WspTerm Lite\r\n")?;
+            } else {
+                write!(stdout, "    WspTerm Lite\r\n")?;
+            }
+
+            write!(stdout, "    Solo mensajes\r\n")?;
+            write!(stdout, "    Sin descargas ni multimedia\r\n\r\n")?;
+
+            write!(stdout, "--------------------\r\n")?;
+            write!(stdout, "  ↑ / ↓  Moverse\r\n")?;
+            write!(stdout, "  ENTER  Seleccionar\r\n")?;
+            write!(stdout, "  Q/ESC  Salir\r\n")?;
+
+            stdout.flush()?;
+
+            if event::poll(Duration::from_millis(100))? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            selected = 0;
+                        }
+
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            selected = 1;
+                        }
+
+                        KeyCode::Enter => {
+                            return Ok(Some(if selected == 0 {
+                                Edition::Normal
+                            } else {
+                                Edition::Lite
+                            }));
+                        }
+
+                        KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Esc => {
+                            return Ok(None);
+                        }
+
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })();
+
+    disable_raw_mode()?;
+
+    write!(stdout, "\x1b[2J\x1b[H")?;
+    stdout.flush()?;
+
+    result
+}
+
+fn main() -> io::Result<()> {
+    let Some(edition) = select_edition()? else {
+        return Ok(());
+    };
+
+    let mut app = App::new(edition);
+
+    load_snapshot(&mut app)?;
+    app.load_display_names();
+    app.refresh_chat_names();
+
+    let (mut bridge, bridge_rx, mut bridge_stdin) = start_bridge(edition)?;
 
     enable_raw_mode()?;
 
@@ -1667,27 +1840,19 @@ fn main() -> io::Result<()> {
         EnterAlternateScreen,
         EnableMouseCapture
     )?;
+    if edition == Edition::Normal {
+        let is_vscode = std::env::var("TERM_PROGRAM")
+            .is_ok_and(|value| value == "vscode");
 
-    let is_vscode = std::env::var("TERM_PROGRAM")
-        .is_ok_and(|value| value == "vscode");
+        let mut picker = Picker::from_query_stdio()
+            .unwrap_or_else(|_| Picker::halfblocks());
 
-    let mut picker = Picker::from_query_stdio_with_options(
-        ratatui_image::picker::cap_parser::QueryStdioOptions {
-            blacklist_protocols: if is_vscode {
-                vec![ProtocolType::Kitty]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap_or_else(|_| Picker::halfblocks());
+        if is_vscode {
+            picker.set_protocol_type(ProtocolType::Iterm2);
+        }
 
-    if is_vscode && matches!(picker.protocol_type(), ProtocolType::Sixel) {
-        picker.set_protocol_type(ProtocolType::Iterm2);
+        app.set_image_picker(picker);
     }
-
-    app.set_image_picker(picker);
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1734,6 +1899,32 @@ fn main() -> io::Result<()> {
                         && key.code == KeyCode::Char('c')
                     {
                         app.running = false;
+                        continue;
+                    }
+                    if app.editing_display_name {
+                        match key.code {
+                            KeyCode::Enter => {
+                                app.confirm_edit_display_name();
+                            }
+
+                            KeyCode::Esc => {
+                                app.cancel_edit_display_name();
+                            }
+
+                            KeyCode::Backspace => {
+                                app.display_name_input.pop();
+                            }
+
+                            KeyCode::Char(c)
+                                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+                            {
+                                app.display_name_input.push(c);
+                            }
+
+                            _ => {}
+                        }
+
                         continue;
                     }
 
@@ -1806,6 +1997,11 @@ fn main() -> io::Result<()> {
                     }
 
                     if app.screen == Screen::Stickers {
+                        if app.edition == Edition::Lite {
+                            app.screen = Screen::Conversation;
+                            continue;
+                        }
+
                         match key.code {
                             KeyCode::Esc => {
                                 app.close_sticker_picker();
@@ -1844,23 +2040,16 @@ fn main() -> io::Result<()> {
 
                                 let encoded = STANDARD.encode(bytes);
 
-                                match send_sticker(
-                                    &mut bridge_stdin,
-                                    &chat_id,
-                                    &encoded,
-                                ) {
+                                match send_sticker(&mut bridge_stdin, &chat_id, &encoded) {
                                     Ok(()) => {
                                         app.close_sticker_picker();
                                         app.message_input.clear();
-                                        app.send_status =
-                                            "Enviando sticker...".to_string();
+                                        app.send_status = "Enviando sticker...".to_string();
                                     }
-
                                     Err(error) => {
                                         app.close_sticker_picker();
-                                        app.send_status = format!(
-                                            "Error escribiendo al bridge: {error}"
-                                        );
+                                        app.send_status =
+                                            format!("Error escribiendo al bridge: {error}");
                                     }
                                 }
                             }
@@ -1953,22 +2142,27 @@ fn main() -> io::Result<()> {
                                 app.scroll_conversation_bottom();
                             }
 
-                        KeyCode::Tab => {
-                            match request_stickers(&mut bridge_stdin) {
-                                Ok(()) => app.open_sticker_picker(),
-                                Err(error) => {
-                                    app.send_status = format!(
-                                        "Error pidiendo stickers: {error}"
-                                    );
+                            KeyCode::Tab => {
+                                if app.edition == Edition::Lite {
+                                    app.send_status =
+                                        "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                    continue;
+                                }
+
+                                match request_stickers(&mut bridge_stdin) {
+                                    Ok(()) => app.open_sticker_picker(),
+                                    Err(error) => {
+                                        app.send_status =
+                                            format!("Error pidiendo stickers: {error}");
+                                    }
                                 }
                             }
-                        }
 
-                        KeyCode::Enter => {
-                            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                                app.message_input.push('\n');
-                                app.send_status.clear();
-                            } else {
+                            KeyCode::Enter => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.message_input.push('\n');
+                                    app.send_status.clear();
+                                } else {
                                     let text = app.message_input.trim().to_string();
 
                                     if text.is_empty() {
@@ -1976,15 +2170,20 @@ fn main() -> io::Result<()> {
                                     }
 
                                     if text == "/sticker" || text == "/stickers" {
+                                        if app.edition == Edition::Lite {
+                                            app.send_status =
+                                                "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                            continue;
+                                        }
+
                                         app.message_input.clear();
                                         app.send_status.clear();
 
                                         match request_stickers(&mut bridge_stdin) {
                                             Ok(()) => app.open_sticker_picker(),
                                             Err(error) => {
-                                                app.send_status = format!(
-                                                    "Error pidiendo stickers: {error}"
-                                                );
+                                                app.send_status =
+                                                    format!("Error pidiendo stickers: {error}");
                                             }
                                         }
 
@@ -2000,6 +2199,12 @@ fn main() -> io::Result<()> {
                                     };
 
                                     if let Some(path) = text.strip_prefix("/sticker ") {
+                                        if app.edition == Edition::Lite {
+                                            app.send_status =
+                                                "Los stickers no están disponibles en WspTerm Lite".to_string();
+                                            continue;
+                                        }
+
                                         let path = path.trim();
 
                                         if path.is_empty() {
@@ -2013,8 +2218,7 @@ fn main() -> io::Result<()> {
                                         ) {
                                             Ok(bytes) => bytes,
                                             Err(error) => {
-                                                app.send_status =
-                                                    format!("Error: {error}");
+                                                app.send_status = format!("Error: {error}");
                                                 continue;
                                             }
                                         };
@@ -2031,7 +2235,6 @@ fn main() -> io::Result<()> {
                                                 app.send_status =
                                                     "Enviando sticker...".to_string();
                                             }
-
                                             Err(error) => {
                                                 app.send_status = format!(
                                                     "Error escribiendo al bridge: {error}"
@@ -2049,10 +2252,8 @@ fn main() -> io::Result<()> {
                                     ) {
                                         Ok(()) => {
                                             app.message_input.clear();
-                                            app.send_status =
-                                                "Enviando...".to_string();
+                                            app.send_status = "Enviando...".to_string();
                                         }
-
                                         Err(error) => {
                                             app.send_status = format!(
                                                 "Error escribiendo al bridge: {error}"
@@ -2084,6 +2285,11 @@ fn main() -> io::Result<()> {
                     match key.code {
                         KeyCode::Char('q') => {
                             app.running = false;
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') => {
+                            if app.active_tab == Tab::Chats {
+                                app.start_edit_display_name();
+                            }
                         }
 
                         KeyCode::Esc => {

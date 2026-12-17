@@ -36,3 +36,44 @@ Thumbs.db
 target
 bridge/history-test-log.jsonl
 bridge/history-test-log.jsonl
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Node.js
+bridge/node_modules/
+
+# WhatsApp authentication and sessions
+bridge/auth/
+bridge/auth-data/
+bridge/auth-data-backup/
+bridge/auth-data.backup-*/
+bridge/auth-test/
+
+# Local WhatsApp data
+bridge/data/
+bridge/*.jsonl
+
+# Logs
+*.log
+*.log.*
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+

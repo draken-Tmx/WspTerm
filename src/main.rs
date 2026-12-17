@@ -69,11 +69,21 @@ pub struct Message {
     pub status: u8,
 }
 
+#[derive(Clone)]
+pub struct Status {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp: i64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
     Conversation,
     Linking,
+    Status,
 }
 
 pub struct App {
@@ -91,6 +101,9 @@ pub struct App {
     pub conversation_scroll: usize,
     pub qr_code: String,
     pub connection_status: String,
+    pub statuses: Vec<Status>,
+    pub selected_status: usize,
+    pub status_scroll: usize,
     contact_names: HashMap<String, String>,
     contact_numbers: HashMap<String, String>,
 }
@@ -112,6 +125,9 @@ impl App {
             conversation_scroll: 0,
             qr_code: String::new(),
             connection_status: "Esperando conexión con WhatsApp...".to_string(),
+            statuses: Vec::new(),
+            selected_status: 0,
+            status_scroll: 0,
             contact_names: HashMap::new(),
             contact_numbers: HashMap::new(),
         }
@@ -175,9 +191,11 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, chat)| {
-                    self.messages
-                        .get(&chat.id)
-                        .is_some_and(|messages| !messages.is_empty())
+                    !is_channel_jid(&chat.id)
+                        && self
+                            .messages
+                            .get(&chat.id)
+                            .is_some_and(|messages| !messages.is_empty())
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -187,15 +205,69 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, chat)| {
-                chat.name.to_lowercase().contains(&query)
-                    || chat.id.to_lowercase().contains(&query)
-                    || chat
-                        .pn_jid
-                        .as_deref()
-                        .is_some_and(|jid| jid.to_lowercase().contains(&query))
+                !is_channel_jid(&chat.id)
+                    && (chat.name.to_lowercase().contains(&query)
+                        || chat.id.to_lowercase().contains(&query)
+                        || chat
+                            .pn_jid
+                            .as_deref()
+                            .is_some_and(|jid| jid.to_lowercase().contains(&query)))
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    pub fn move_status_selection(&mut self, down: bool) {
+        if self.statuses.is_empty() {
+            self.selected_status = 0;
+            return;
+        }
+
+        if self.selected_status >= self.statuses.len() {
+            self.selected_status = self.statuses.len() - 1;
+            return;
+        }
+
+        if down {
+            self.selected_status =
+                (self.selected_status + 1) % self.statuses.len();
+        } else {
+            self.selected_status = if self.selected_status == 0 {
+                self.statuses.len() - 1
+            } else {
+                self.selected_status - 1
+            };
+        }
+
+        self.status_scroll = 0;
+    }
+
+    pub fn open_status(&mut self) {
+        if self.statuses.is_empty() {
+            return;
+        }
+
+        self.selected_status =
+            self.selected_status.min(self.statuses.len() - 1);
+        self.status_scroll = 0;
+        self.screen = Screen::Status;
+    }
+
+    pub fn close_status(&mut self) {
+        self.screen = Screen::Home;
+        self.status_scroll = 0;
+    }
+
+    pub fn selected_status(&self) -> Option<&Status> {
+        self.statuses.get(self.selected_status)
+    }
+
+    pub fn scroll_status_up(&mut self, amount: usize) {
+        self.status_scroll = self.status_scroll.saturating_add(amount);
+    }
+
+    pub fn scroll_status_down(&mut self, amount: usize) {
+        self.status_scroll = self.status_scroll.saturating_sub(amount);
     }
 
     pub fn selected_chat(&self) -> Option<&Chat> {
@@ -423,6 +495,15 @@ impl App {
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
+            if normalize_jid(remote_jid) == "status@broadcast" {
+                self.ingest_status(key, value);
+                continue;
+            }
+
+            if is_channel_jid(remote_jid) || is_channel_jid(remote_alt) {
+                continue;
+            }
+
             let Some(chat_id) = self.chats.iter().find_map(|chat| {
                 let aliases = [
                     chat.id.as_str(),
@@ -550,6 +631,10 @@ impl App {
                 continue;
             };
 
+            if is_channel_jid(id) {
+                continue;
+            }
+
             let pn_jid = value
                 .get("pnJid")
                 .and_then(Value::as_str)
@@ -607,6 +692,10 @@ impl App {
             let Some(id) = contact.get("id").and_then(Value::as_str) else {
                 continue;
             };
+
+            if is_channel_jid(id) {
+                continue;
+            }
 
             let phone_number = contact
                 .get("phoneNumber")
@@ -718,7 +807,109 @@ impl App {
             }
         }
 
+        let status_names: Vec<String> = self
+            .statuses
+            .iter()
+            .map(|status| {
+                if status.sender_id == "me" {
+                    "Yo".to_string()
+                } else {
+                    self.resolve_name(&status.sender_id, None, None)
+                }
+            })
+            .collect();
+
+        for (status, name) in self.statuses.iter_mut().zip(status_names) {
+            status.sender_name = name;
+        }
+
         self.sort_chats();
+    }
+
+    fn ingest_status(&mut self, key: &Value, value: &Value) {
+        let Some(message) = value.get("message") else {
+            return;
+        };
+
+        let Some(text) = extract_message_text(message) else {
+            return;
+        };
+
+        let id = key
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let from_me = key
+            .get("fromMe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut sender_id = key
+            .get("participant")
+            .and_then(Value::as_str)
+            .or_else(|| key.get("participantAlt").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+
+        if sender_id.is_empty() && from_me {
+            sender_id = "me".to_string();
+        }
+
+        let sender_name = if sender_id == "me" {
+            "Yo".to_string()
+        } else {
+            self.resolve_name(&sender_id, None, None)
+        };
+
+        let timestamp = value
+            .get("messageTimestamp")
+            .and_then(parse_integer)
+            .unwrap_or(0);
+
+        if !id.is_empty() {
+            if let Some(existing) = self.statuses.iter_mut().find(|status| {
+                status.id == id
+            }) {
+                if existing.text.is_empty() {
+                    existing.text = text;
+                }
+
+                if existing.timestamp == 0 {
+                    existing.timestamp = timestamp;
+                }
+
+                if !sender_id.is_empty() {
+                    existing.sender_id = sender_id;
+                    existing.sender_name = sender_name;
+                }
+
+                self.sort_statuses();
+                return;
+            }
+        }
+
+        self.statuses.push(Status {
+            id,
+            sender_id,
+            sender_name,
+            text,
+            timestamp,
+        });
+
+        self.sort_statuses();
+    }
+
+    fn sort_statuses(&mut self) {
+        self.statuses.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+        if self.statuses.is_empty() {
+            self.selected_status = 0;
+        } else {
+            self.selected_status =
+                self.selected_status.min(self.statuses.len() - 1);
+        }
     }
 
     fn sort_chats(&mut self) {
@@ -774,7 +965,43 @@ fn parse_integer(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
 }
 
+fn unwrap_message(message: &Value) -> &Value {
+    for key in [
+        "ephemeralMessage",
+        "viewOnceMessage",
+        "viewOnceMessageV2",
+        "viewOnceMessageV2Extension",
+        "documentWithCaptionMessage",
+        "editedMessage",
+        "deviceSentMessage",
+    ] {
+        if let Some(inner) = message
+            .get(key)
+            .and_then(|value| value.get("message"))
+        {
+            return unwrap_message(inner);
+        }
+    }
+
+    message
+}
+
+fn with_caption(label: &str, content: &Value) -> String {
+    let caption = content
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty());
+
+    match caption {
+        Some(caption) => format!("{label} {caption}"),
+        None => label.to_string(),
+    }
+}
+
 fn extract_message_text(message: &Value) -> Option<String> {
+    let message = unwrap_message(message);
+
     if let Some(text) = message
         .get("conversation")
         .and_then(Value::as_str)
@@ -790,27 +1017,44 @@ fn extract_message_text(message: &Value) -> Option<String> {
         return Some(text.to_string());
     }
 
-    if message.get("stickerMessage").is_some() {
-        return Some("[Sticker]".to_string());
+    if let Some(sticker) = message.get("stickerMessage") {
+        let animated = sticker
+            .get("isAnimated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        return Some(
+            if animated {
+                "[Sticker animado]"
+            } else {
+                "[Sticker]"
+            }
+            .to_string(),
+        );
     }
 
-    if message.get("imageMessage").is_some() {
-        return Some("[Imagen]".to_string());
+    if let Some(content) = message.get("imageMessage") {
+        return Some(with_caption("[Imagen]", content));
     }
 
-    if message.get("videoMessage").is_some() {
-        return Some("[Video]".to_string());
+    if let Some(content) = message.get("videoMessage") {
+        return Some(with_caption("[Video]", content));
     }
 
     if message.get("audioMessage").is_some() {
         return Some("[Audio]".to_string());
     }
 
-    if message.get("documentMessage").is_some() {
-        return Some("[Documento]".to_string());
+    if let Some(content) = message.get("documentMessage") {
+        return Some(with_caption("[Documento]", content));
     }
 
     None
+}
+
+fn is_channel_jid(value: &str) -> bool {
+    let normalized = normalize_jid(value);
+    normalized.ends_with("@newsletter") || normalized.ends_with("@broadcast")
 }
 
 fn add_alias(aliases: &mut HashSet<String>, value: &str) {
@@ -1069,6 +1313,42 @@ fn main() -> io::Result<()> {
                         continue;
                     }
 
+                    if app.screen == Screen::Status {
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.close_status();
+                            }
+
+                            KeyCode::Up => {
+                                app.scroll_status_up(1);
+                            }
+
+                            KeyCode::Down => {
+                                app.scroll_status_down(1);
+                            }
+
+                            KeyCode::PageUp => {
+                                app.scroll_status_up(8);
+                            }
+
+                            KeyCode::PageDown => {
+                                app.scroll_status_down(8);
+                            }
+
+                            KeyCode::Left => {
+                                app.move_status_selection(false);
+                            }
+
+                            KeyCode::Right => {
+                                app.move_status_selection(true);
+                            }
+
+                            _ => {}
+                        }
+
+                        continue;
+                    }
+
                     if app.screen == Screen::Linking {
                         match key.code {
                             KeyCode::Esc => {
@@ -1184,22 +1464,33 @@ fn main() -> io::Result<()> {
                         }
 
                         KeyCode::Char('/') => {
+                            app.active_tab = Tab::Chats;
                             app.search_active = true;
                             app.search_query.clear();
                             app.selected_index = 0;
                         }
 
                         KeyCode::Down | KeyCode::Char('j') => {
-                            app.move_selection(true);
+                            if app.active_tab == Tab::Estados {
+                                app.move_status_selection(true);
+                            } else {
+                                app.move_selection(true);
+                            }
                         }
 
                         KeyCode::Up | KeyCode::Char('k') => {
-                            app.move_selection(false);
+                            if app.active_tab == Tab::Estados {
+                                app.move_status_selection(false);
+                            } else {
+                                app.move_selection(false);
+                            }
                         }
 
-                        KeyCode::Enter => {
-                            app.open_chat();
-                        }
+                        KeyCode::Enter => match app.active_tab {
+                            Tab::Chats => app.open_chat(),
+                            Tab::Estados => app.open_status(),
+                            Tab::Llamadas => {}
+                        },
 
                         KeyCode::Right => {
                             app.active_tab = app.active_tab.next();

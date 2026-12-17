@@ -4,10 +4,13 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Padding, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui_image::picker::ProtocolType;
+use ratatui_image::Image as StickerWidget;
 
 use crate::{App, Screen, Tab};
 
@@ -40,7 +43,60 @@ pub fn render(frame: &mut Frame, app: &App) {
         Screen::Conversation => render_conversation(frame, area, app),
         Screen::Linking => render_linking(frame, area, app),
         Screen::Status => render_status(frame, area, app),
+        Screen::Stickers => render_sticker_picker(frame, area, app),
     }
+
+    if app.screen == Screen::Home && app.pending_delete.is_some() {
+        render_delete_confirm(frame, area, app);
+    }
+}
+
+fn render_delete_confirm(frame: &mut Frame, area: Rect, app: &App) {
+    let name = app
+        .pending_delete_chat()
+        .map(|chat| chat.name.as_str())
+        .unwrap_or("este chat");
+
+    let popup_width = area.width.saturating_sub(4).clamp(30, 64).min(area.width);
+    let popup_height = 5u16.min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    let max_name = popup_width.saturating_sub(6) as usize;
+    let text = format!("¿Eliminar chat con {}?", truncate_text(name, max_name));
+
+    let dialog = Paragraph::new(vec![
+        Line::from(Span::styled(
+            text,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "ENTER confirmar | ESC cancelar",
+            Style::default().fg(MUTED),
+        )),
+    ])
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: true })
+    .block(
+        Block::default()
+            .title(Span::styled(
+                " ELIMINAR CHAT ",
+                Style::default()
+                    .fg(Color::Rgb(255, 100, 100))
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Rgb(255, 100, 100)))
+            .style(Style::default().bg(PANEL)),
+    );
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(dialog, popup);
 }
 
 fn render_home(frame: &mut Frame, area: Rect, app: &App) {
@@ -629,11 +685,15 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(""),
         ];
 
-        for line in status.text.split('\n') {
-            lines.push(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(TEXT),
-            )));
+        if let Some(image) = app.stickers.get(&status.id) {
+            lines.extend(sticker_lines(image, PANEL_LIGHT));
+        } else {
+            for line in status.text.split('\n') {
+                lines.push(Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(TEXT),
+                )));
+            }
         }
 
         let inner = Rect {
@@ -663,6 +723,271 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(" ESC volver | ←→ cambiar estado | ↑↓ desplazar ")
             .alignment(Alignment::Center)
             .style(Style::default().fg(MUTED).bg(PANEL));
+
+    frame.render_widget(footer, layout[2]);
+}
+
+fn render_sticker_picker(frame: &mut Frame, area: Rect, app: &App) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let chat_name = app
+        .selected_chat()
+        .map(|chat| chat.name.as_str())
+        .unwrap_or("Chat");
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " ‹ ",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("Stickers para {}", chat_name),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+    ]))
+    .style(Style::default().bg(PANEL))
+    .block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(BORDER)),
+    );
+
+    frame.render_widget(header, layout[0]);
+
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(38),
+            Constraint::Percentage(62),
+        ])
+        .split(layout[1]);
+
+    let list_block = Block::default()
+        .title(Span::styled(
+            format!(" STICKERS ({}) ", app.sticker_library.len()),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .style(Style::default().bg(PANEL));
+
+    let list_inner = list_block.inner(columns[0]);
+    frame.render_widget(list_block, columns[0]);
+
+    let preview_block = Block::default()
+        .title(Span::styled(
+            " VISTA PREVIA ",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .style(Style::default().bg(PANEL));
+
+    let preview_inner = preview_block.inner(columns[1]);
+    frame.render_widget(preview_block, columns[1]);
+
+    if app.sticker_loading && app.sticker_library.is_empty() {
+        let loading = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Cargando stickers de WhatsApp...",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Se están leyendo tus favoritos y stickers de chats.",
+                Style::default().fg(MUTED),
+            )),
+        ])
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+
+        let centered = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(4),
+                Constraint::Min(1),
+            ])
+            .split(preview_inner);
+
+        frame.render_widget(loading, centered[1]);
+    } else if app.sticker_library.is_empty() {
+        let hint = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "No hay stickers en tu cuenta",
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Los stickers de WhatsApp que envíes, recibas",
+                Style::default().fg(MUTED),
+            )),
+            Line::from(Span::styled(
+                "o marques como favoritos aparecerán acá.",
+                Style::default().fg(MUTED),
+            )),
+        ])
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+
+        let centered = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(4),
+                Constraint::Min(1),
+            ])
+            .split(preview_inner);
+
+        frame.render_widget(hint, centered[1]);
+    } else {
+        let max_width = (list_inner.width as usize).saturating_sub(3).max(1);
+        let visible_height = list_inner.height as usize;
+        let start = if visible_height == 0 {
+            0
+        } else {
+            app.selected_sticker
+                .saturating_sub(visible_height.saturating_sub(1))
+        };
+        let end = app
+            .sticker_library
+            .len()
+            .min(start.saturating_add(visible_height.max(1)));
+        let mut lines = Vec::with_capacity(end.saturating_sub(start));
+
+        for (index, entry) in app
+            .sticker_library
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+        {
+            let selected = index == app.selected_sticker;
+            let background = if selected { PANEL_LIGHT } else { PANEL };
+            let label = if entry.favorite {
+                format!("★ {}", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            let name = truncate_text(&label, max_width);
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if selected { "▌ " } else { "  " },
+                    Style::default().fg(GREEN).bg(background),
+                ),
+                Span::styled(
+                    name,
+                    Style::default()
+                        .fg(if selected { GREEN } else { TEXT })
+                        .bg(background)
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ]));
+        }
+
+        let list = Paragraph::new(lines).style(Style::default().bg(PANEL));
+
+        frame.render_widget(list, list_inner);
+
+        if let Some(protocol) = app.selected_sticker_preview_protocol() {
+            let area = protocol.size();
+            let left = preview_inner
+                .width
+                .saturating_sub(area.width)
+                / 2;
+            let top = preview_inner
+                .height
+                .saturating_sub(area.height)
+                / 2;
+            let target = Rect {
+                x: preview_inner.x.saturating_add(left),
+                y: preview_inner.y.saturating_add(top),
+                width: area.width.min(preview_inner.width),
+                height: area.height.min(preview_inner.height),
+            };
+
+            frame.render_widget(StickerWidget::new(protocol), target);
+        } else if let Some(image) = app.selected_sticker_preview_image() {
+            let lines = sticker_lines(image, PANEL);
+            let content = Paragraph::new(Text::from(lines))
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(PANEL));
+
+            let image_rows = (image.height as usize).div_ceil(4).max(1) as u16;
+            let top = preview_inner
+                .height
+                .saturating_sub(image_rows)
+                / 2;
+            let target = Rect {
+                x: preview_inner.x,
+                y: preview_inner.y.saturating_add(top),
+                width: preview_inner.width,
+                height: preview_inner.height.saturating_sub(top),
+            };
+
+            frame.render_widget(content, target);
+        } else {
+            let name = app
+                .sticker_library
+                .get(app.selected_sticker)
+                .map(|entry| entry.name.as_str())
+                .unwrap_or("");
+
+            let error = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "No se pudo mostrar la vista previa",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    name.to_string(),
+                    Style::default().fg(TEXT),
+                )),
+            ])
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true });
+
+            let centered = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(3),
+                    Constraint::Min(1),
+                ])
+                .split(preview_inner);
+
+            frame.render_widget(error, centered[1]);
+        }
+    }
+
+    let native_images = app
+        .image_picker
+        .as_ref()
+        .is_some_and(|picker| {
+            !matches!(picker.protocol_type(), ProtocolType::Halfblocks)
+        });
+
+    let footer_text = if native_images {
+        " ↑↓ seleccionar | ENTER enviar | ESC volver "
+    } else {
+        " ↑↓ | ENTER enviar | ESC | Imágenes: activá terminal.integrated.enableImages "
+    };
+
+    let footer = Paragraph::new(footer_text)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(MUTED).bg(PANEL));
 
     frame.render_widget(footer, layout[2]);
 }
@@ -702,7 +1027,225 @@ fn message_status(status: u8) -> (&'static str, Color) {
     }
 }
 
-fn message_lines(message: &crate::Message) -> Vec<Line<'static>> {
+const BRAILLE_BITS: [[u8; 2]; 4] = [
+    [0x01, 0x08],
+    [0x02, 0x10],
+    [0x04, 0x20],
+    [0x40, 0x80],
+];
+
+fn sticker_rgb(
+    image: &crate::stickers::StickerImage,
+    x: usize,
+    y: usize,
+    background: [u8; 3],
+) -> [u8; 3] {
+    if x >= image.width as usize || y >= image.height as usize {
+        return background;
+    }
+
+    let pixel = image.pixels[y * image.width as usize + x];
+
+    if pixel[3] == 0 {
+        return background;
+    }
+
+    let alpha = pixel[3] as u32;
+    let inverse = 255 - alpha;
+
+    [
+        ((pixel[0] as u32 * alpha + background[0] as u32 * inverse) / 255) as u8,
+        ((pixel[1] as u32 * alpha + background[1] as u32 * inverse) / 255) as u8,
+        ((pixel[2] as u32 * alpha + background[2] as u32 * inverse) / 255) as u8,
+    ]
+}
+
+fn distance_sq(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let red = a[0] as i32 - b[0] as i32;
+    let green = a[1] as i32 - b[1] as i32;
+    let blue = a[2] as i32 - b[2] as i32;
+
+    (red * red + green * green + blue * blue) as u32
+}
+
+fn average_rgb(sum: [u32; 3], count: u32) -> [u8; 3] {
+    [
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+    ]
+}
+
+fn rgba_color(rgb: [u8; 3]) -> Color {
+    Color::Rgb(rgb[0], rgb[1], rgb[2])
+}
+
+fn sticker_lines(
+    image: &crate::stickers::StickerImage,
+    background: Color,
+) -> Vec<Line<'static>> {
+    let background_rgb = match background {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [0, 0, 0],
+    };
+
+    let cell_cols = (image.width as usize).div_ceil(2);
+    let cell_rows = (image.height as usize).div_ceil(4);
+    let mut lines = Vec::with_capacity(cell_rows);
+
+    for cell_y in 0..cell_rows {
+        let mut spans = Vec::with_capacity(cell_cols);
+
+        for cell_x in 0..cell_cols {
+            let mut pixels = [[0u8; 3]; 8];
+
+            for sub_y in 0..4 {
+                for sub_x in 0..2 {
+                    pixels[sub_y * 2 + sub_x] = sticker_rgb(
+                        image,
+                        cell_x * 2 + sub_x,
+                        cell_y * 4 + sub_y,
+                        background_rgb,
+                    );
+                }
+            }
+
+            let mut sums = [0u32; 3];
+
+            for pixel in &pixels {
+                sums[0] += pixel[0] as u32;
+                sums[1] += pixel[1] as u32;
+                sums[2] += pixel[2] as u32;
+            }
+
+            let mean = average_rgb(sums, 8);
+            let mut farthest = mean;
+            let mut max_distance = 0;
+
+            for pixel in &pixels {
+                let distance = distance_sq(*pixel, mean);
+
+                if distance > max_distance {
+                    max_distance = distance;
+                    farthest = *pixel;
+                }
+            }
+
+            if max_distance < 12 {
+                let color = rgba_color(mean);
+
+                spans.push(Span::styled(
+                    " ",
+                    Style::default().fg(color).bg(color),
+                ));
+                continue;
+            }
+
+            let mut color_a = mean;
+            let mut color_b = farthest;
+            let mut count_a = 8u32;
+            let mut count_b = 0u32;
+
+            for _ in 0..3 {
+                let mut sum_a = [0u32; 3];
+                let mut sum_b = [0u32; 3];
+                let mut total_a = 0u32;
+                let mut total_b = 0u32;
+
+                for pixel in &pixels {
+                    if distance_sq(*pixel, color_a) <= distance_sq(*pixel, color_b) {
+                        sum_a[0] += pixel[0] as u32;
+                        sum_a[1] += pixel[1] as u32;
+                        sum_a[2] += pixel[2] as u32;
+                        total_a += 1;
+                    } else {
+                        sum_b[0] += pixel[0] as u32;
+                        sum_b[1] += pixel[1] as u32;
+                        sum_b[2] += pixel[2] as u32;
+                        total_b += 1;
+                    }
+                }
+
+                if total_a > 0 {
+                    color_a = average_rgb(sum_a, total_a);
+                }
+
+                if total_b > 0 {
+                    color_b = average_rgb(sum_b, total_b);
+                }
+
+                count_a = total_a;
+                count_b = total_b;
+            }
+
+            if count_b == 0 {
+                let color = rgba_color(color_a);
+
+                spans.push(Span::styled(
+                    " ",
+                    Style::default().fg(color).bg(color),
+                ));
+                continue;
+            }
+
+            let (background_color, foreground_color) = if count_a >= count_b {
+                (color_a, color_b)
+            } else {
+                (color_b, color_a)
+            };
+
+            let mut mask = 0u8;
+
+            for sub_y in 0..4 {
+                for sub_x in 0..2 {
+                    let pixel = pixels[sub_y * 2 + sub_x];
+
+                    if distance_sq(pixel, foreground_color)
+                        < distance_sq(pixel, background_color)
+                    {
+                        mask |= BRAILLE_BITS[sub_y][sub_x];
+                    }
+                }
+            }
+
+            let cell_background = rgba_color(background_color);
+            let foreground = rgba_color(foreground_color);
+
+            if mask == 0 {
+                spans.push(Span::styled(
+                    " ",
+                    Style::default().fg(cell_background).bg(cell_background),
+                ));
+                continue;
+            }
+
+            let symbol = char::from_u32(0x2800 + mask as u32).unwrap_or(' ');
+
+            spans.push(Span::styled(
+                symbol.to_string(),
+                Style::default().fg(foreground).bg(cell_background),
+            ));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    lines
+}
+
+fn message_lines(
+    message: &crate::Message,
+    app: &App,
+    background: Color,
+) -> Vec<Line<'static>> {
+    if app.sticker_protocols.contains_key(&message.id) {
+        return Vec::new();
+    }
+
+    if let Some(image) = app.stickers.get(&message.id) {
+        return sticker_lines(image, background);
+    }
+
     let mut lines: Vec<Vec<Span<'static>>> = message
         .text
         .split('\n')
@@ -775,6 +1318,31 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
     let mut total_height = 0usize;
 
     for message in messages {
+        let tick_rows = usize::from(message.from_me);
+
+        if let Some(protocol) = app.sticker_protocols.get(&message.id) {
+            let size = protocol.size();
+            let bubble_width = (size.width as usize)
+                .max(1)
+                .min(max_bubble_width);
+            let bubble_height = size.height.max(1) as usize + tick_rows;
+
+            heights.push((bubble_width as u16, bubble_height));
+            total_height += bubble_height + 1;
+            continue;
+        }
+
+        if let Some(image) = app.stickers.get(&message.id) {
+            let cell_cols = (image.width as usize).div_ceil(2);
+            let cell_rows = (image.height as usize).div_ceil(4);
+            let bubble_width = cell_cols.max(1).min(max_bubble_width);
+            let bubble_height = cell_rows.max(1) + tick_rows;
+
+            heights.push((bubble_width as u16, bubble_height));
+            total_height += bubble_height + 1;
+            continue;
+        }
+
         let status_width = if message.from_me { 4 } else { 0 };
 
         let text_width = message
@@ -875,17 +1443,86 @@ fn render_message_area(frame: &mut Frame, area: Rect, app: &App) {
                     .saturating_sub(message_start)
                     .min(u16::MAX as usize) as u16;
 
-                let bubble = Paragraph::new(Text::from(message_lines(message)))
-                    .style(Style::default().fg(TEXT).bg(background))
-                    .wrap(Wrap { trim: true })
-                    .scroll((skipped_rows, 0))
-                    .block(
-                        Block::default()
-                            .style(Style::default().bg(background))
-                            .padding(Padding::new(1, 1, 1, 1)),
-                    );
+                let protocol = app.sticker_protocols.get(&message.id);
+                let sticker_image = app.stickers.get(&message.id);
 
-                frame.render_widget(bubble, bubble_area);
+                if protocol.is_some() || sticker_image.is_some() {
+                    let image_height = bubble_height
+                        .saturating_sub(usize::from(message.from_me))
+                        as u16;
+
+                    if skipped_rows == 0 {
+                        if let Some(protocol) = protocol {
+                            let size = protocol.size();
+
+                            if bubble_area.width >= size.width
+                                && bubble_area.height >= size.height
+                            {
+                                let image_area = Rect {
+                                    x: bubble_area.x,
+                                    y: bubble_area.y,
+                                    width: size.width,
+                                    height: size.height,
+                                };
+
+                                frame.render_widget(
+                                    StickerWidget::new(protocol),
+                                    image_area,
+                                );
+                            }
+                        } else if let Some(image) = sticker_image {
+                            let image_area = Rect {
+                                x: bubble_area.x,
+                                y: bubble_area.y,
+                                width: bubble_area.width,
+                                height: image_height.min(bubble_area.height),
+                            };
+
+                            let lines = sticker_lines(image, BACKGROUND);
+                            let paragraph = Paragraph::new(Text::from(lines))
+                                .style(Style::default().bg(BACKGROUND));
+
+                            frame.render_widget(paragraph, image_area);
+                        }
+
+                        if message.from_me
+                            && bubble_area.height > image_height
+                        {
+                            let (ticks, color) = message_status(message.status);
+                            let tick_area = Rect {
+                                x: bubble_area.x,
+                                y: bubble_area.y.saturating_add(image_height),
+                                width: bubble_area.width,
+                                height: 1,
+                            };
+
+                            let tick_line = Paragraph::new(Line::from(Span::styled(
+                                ticks,
+                                Style::default()
+                                    .fg(color)
+                                    .add_modifier(Modifier::BOLD),
+                            )))
+                            .alignment(Alignment::Right)
+                            .style(Style::default().bg(BACKGROUND));
+
+                            frame.render_widget(tick_line, tick_area);
+                        }
+                    }
+                } else {
+                    let lines = message_lines(message, app, background);
+
+                    let bubble = Paragraph::new(Text::from(lines))
+                        .style(Style::default().fg(TEXT).bg(background))
+                        .scroll((skipped_rows, 0))
+                        .wrap(Wrap { trim: true })
+                        .block(
+                            Block::default()
+                                .style(Style::default().bg(background))
+                                .padding(Padding::new(1, 1, 1, 1)),
+                        );
+
+                    frame.render_widget(bubble, bubble_area);
+                }
             }
         }
 
@@ -948,7 +1585,8 @@ fn render_message_input(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_conversation_footer(frame: &mut Frame, area: Rect, app: &App) {
     let text = if app.send_status.is_empty() {
-        " ↑↓ mover | PGUP/PGDN página | HOME/END extremos | ENTER enviar ".to_string()
+        " ↑↓ mover | PgUp/PgDn | ENTER enviar | TAB stickers | ESC volver "
+            .to_string()
     } else {
         format!(" {} ", app.send_status)
     };
@@ -970,16 +1608,25 @@ fn render_conversation_footer(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let text = if app.search_active {
-        " ENTER confirmar | ESC cancelar "
+        " ENTER confirmar | ESC cancelar ".to_string()
+    } else if !app.send_status.is_empty() {
+        format!(" {} ", app.send_status)
     } else if app.active_tab == Tab::Estados {
-        " ↑↓ seleccionar | ENTER ver | / buscar contactos | Q salir "
+        " ↑↓ seleccionar | ENTER ver | / buscar contactos | Q salir ".to_string()
     } else {
-        " ↑↓ seleccionar | ENTER abrir | / buscar contactos | Q salir "
+        " ↑↓ seleccionar | ENTER abrir | SUPR/BORRAR eliminar | / buscar | Q salir "
+            .to_string()
+    };
+
+    let color = if app.send_status.starts_with("Error") {
+        Color::Rgb(255, 100, 100)
+    } else {
+        MUTED
     };
 
     let footer = Paragraph::new(text)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(MUTED).bg(PANEL));
+        .style(Style::default().fg(color).bg(PANEL));
 
     frame.render_widget(footer, area);
 }
